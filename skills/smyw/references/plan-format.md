@@ -87,7 +87,7 @@
   - **存量页面改造**：填 `path`（目标项目路由，如 `/risk/orders`）+ `patch`（增量 JS 补丁）+ 可选 `css`。
   - **从 0 到 1 新页面**：填 `html`（相对于 `plan.json` 的独立 HTML 文件路径），评审壳自动以单视图交互模式展示。
   - `changes[]`：每一项的 `id` 与补丁里 `__smyw.mark(el, id, type)` 对应，评审壳左侧列表或画布数字角标点击时会自动高亮定位并打开批注抽屉。
-  - `panels[]`（可选，推荐用于弹窗 / 抽屉 / 浮层 / 多级子页面）：在画布模式主页面「改动后」右侧**按层级逐步展开**，并用连线从主页面的触发按钮（`fromSelector` / `from`）直连到次级面板的「改动前 vs 改动后」对比卡片；支持用 `parent: "<panelId>"` 声明二级/三级子面板（如按钮 1 打开抽屉 → 抽屉内按钮 2 打开二次确认弹窗）。常用字段：`id`、`name`、`kind`（`modal | drawer | popover | subpage`）、`change`（`added | modified | removed`）、`from`（主页面 change id）、`fromSelector`（触发按钮选择器）、`parent`（上级 panel id）、`triggerLabel`（连线标签）、`width`、`afterAction`（如 `"click:#p-open-graph"`）、`extract`（隔离展示的选择器，如 `"#d-graph .ant-drawer"`）、`beforeAction` / `beforePath`（修改已有弹窗时用于左侧「改动前」对比）。
+  - `panels[]`（可选，推荐用于弹窗 / 抽屉 / 浮层 / 多级子页面）：在画布模式主页面「改动后」右侧**按层级逐步展开**，并用连线从主页面的触发按钮（`fromSelector` / `from`）直连到次级面板的「改动前 vs 改动后」对比卡片；支持用 `parent: "<panelId>"` 声明二级/三级子面板（如按钮 1 打开抽屉 → 抽屉内按钮 2 打开二次确认弹窗）。常用字段：`id`、`name`、`kind`（`modal | drawer | popover | subpage`）、`change`（`added | modified | removed`）、`from`（主页面 change id）、`fromSelector`（触发按钮选择器）、`parent`（上级 panel id）、`triggerLabel`（连线标签）、`width`、`afterAction`（支持 `;` 串联多步如 `"click:#p-open-graph;click:#d-graph-block-all"`）、`extract`（隔离展示的选择器，如 `"#d-graph .ant-drawer"`）、`beforeAction` / `beforeExtract` / `beforePath`（修改已有弹窗时用于左侧「改动前」对比）。
 - `flows[]`：评审壳「流程变化」页会自动渲染**改动前 vs 改动后多泳道对比图**。`actor` 支持 `user | frontend | backend | db | external | system`；`before` 填写改前文案/角色/函数；`fn` 展示关联接口或方法；`target` 指向页面改动 `id`（支持「↗ 在界面定位」跳转）。
 - `backend[]`：评审壳「后端与数据」页会自动拆分为**数据库表与字段变化**（`kind: "model"`）与**后端服务与接口变化**（`kind: "service" | "api" | "job" | "config"`）两组，呈现改动前 vs 改动后对比；子项 `items[]` 的 `kind` 支持 `api | function | field | index | config`，`modified` 项可用 `before` 标注改前定义。
 - `stage`：`prototype`（默认）/ `implementing` / `done`；每轮按用户反馈修改后递增 `version`。
@@ -109,5 +109,18 @@
 
 ### 写 Patch 的最佳实践
 1. **绝不重画未改动区域**：侧栏、顶栏、原有数据行直接保留，只用 DOM 增量插拔修改部分。
-2. **用真实交互替代文字说明**：弹窗、抽屉、下拉菜单、折叠面板、表单联动直接绑 `onclick`，让用户在「改动后（可交互）」模式里真正点着试。
-3. **补丁可安全重复/热重载**：不要修改原项目源码文件；保存 `plan.json` 或 `patches/*.js` 后浏览器会在 ~120ms 内自动热刷新。
+2. **用真实交互替代文字说明**：弹窗、抽屉、下拉菜单、折叠面板、表单联动直接绑 `onclick`，让用户在「1:1 交互预览」里真正点着试。
+3. **补丁可安全重复/热重载**：不要修改原项目源码文件；保存 `plan.json` 或 `patches/*.js` 后浏览器会在 ~140ms 内自动无闪烁热刷新。
+
+## 4. 画布直接编辑指令：`smyw-edit@1`
+
+用户在画布上直接修改文案、调整布局、转换弹层或拖拽连线重绑触发器后，发送消息时会在 `editsFile` 中附带结构化 JSON（`format: "smyw-edit@1"`）：
+
+| `op` | 含义与落地方式 |
+|---|---|
+| `text` | 修改指定元素（主页面或 `panel` 内）文案 `from` → `to` |
+| `style` | 调整布局（`row/col/grid2/grid3`）、宽度（`50%/100%`）或按钮样式变体 |
+| `move` / `dup` / `hide` / `insert` | 调整节点位置、复制、删除/隐藏或插入组件块 |
+| `convert` | 将 `target` 区块转为 `modal` / `drawer`：在 Patch 中改为触发按钮 + 弹层，并在 `plan.json` 的 `panels[]` 登记 |
+| `relink` | 将 `panel` 的触发入口改绑到新的 `fromSelector`（及可选上级 `parent`）：同步更新 Patch 点击事件与 `panels[]` 的 `fromSelector` / `afterAction` / `triggerLabel` |
+| `planEdits` | 用户在「流程变化」或「后端与数据」页直接修改后的 `flows` / `backend` 完整数组，可直接合并进 `plan.json` |

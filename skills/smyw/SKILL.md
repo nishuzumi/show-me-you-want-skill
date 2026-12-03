@@ -36,13 +36,13 @@ metadata:
      node <skill_dir>/scripts/bridge.mjs wait .smyw/<feature>/plan.json --brief --timeout 0
      ```
 4. **响应实时对话与热更新**：
-   - 收到用户消息后，读取返回的 `reqFile`（包含用户文字、选中的精确 CSS selector 与附带批注汇总）。
-   - 用 `bridge.mjs status` 推送进度 → 直接局部修改 `patches/<page>.js` 与 `plan.json`（递增 `version`）→ 校验通过后执行：
+   - 收到用户消息后，读取返回的 `reqFile`（包含用户文字、选中的精确 CSS selector 与附带批注汇总）；若返回了 `editsFile`，一并读取用户在画布上做的直接编辑指令（`smyw-edit@1`，含改字、调布局、转弹窗 `convert`、改绑触发连线 `relink` 以及流程/后端 `planEdits`）。
+   - 用 `bridge.mjs status` 推送进度 → 若只需问答讨论，直接回复且**不要递增 `version`**（系统会自动保留用户的画布草稿）；若需修改原型，局部更新 `patches/<page>.js` 与 `plan.json`（递增 `version`），校验通过后执行：
      ```bash
      node <skill_dir>/scripts/bridge.mjs reply .smyw/<feature>/plan.json --text "已更新为 v2：……"
      ```
-   - 浏览器会自动热重载 After 面板并在对话框显示 `已热更新 v1 → v2`。
-   - 随后继续挂起 `bridge.mjs wait --brief --timeout 0` 等待下一条消息，直到收到 `kind === "approve"`（用户点击「✓ 确认方案」）。
+   - `version` 递增后服务端会自动吸收本轮提交的画布草稿并通知浏览器无闪烁热刷新（如只需吸收指定 ID 可加 `--absorbed <id1,id2>`，需保留草稿可加 `--keep-edits`）。
+   - 随后继续挂起 `bridge.mjs wait --brief --timeout 0` 等待下一条消息，直到收到 `kind === "approve"`（用户点击「确认方案」）。
 5. **确认后落地代码并收尾**：
    - 用户确认方案后，执行 `node <skill_dir>/scripts/bridge.mjs stop .smyw/<feature>/plan.json` 关闭代理服务，再按照确认后的方案正式修改项目源代码。
 
