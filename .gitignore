@@ -2,4 +2,8 @@ node_modules/
 dist/
 tests/screenshots/
 .smyw/
+.live.json
+.live-inbox/
+.live-log.md
+.smyw-edits.json
 .DS_Store

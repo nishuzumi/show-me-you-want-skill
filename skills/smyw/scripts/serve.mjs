@@ -1,171 +1,190 @@
 #!/usr/bin/env node
-// smyw live server: serves preview.html with a real-time Agent chat drawer over local HTTP + SSE.
-// Supports two agent drivers:
-//   - queue  (default): exposes a local bridge queue for the current AI conversation or a Preview Subagent via bridge.mjs
-//   - claude          : on-demand Claude Code CLI adapter (--resume + --fork-session) with real-time token streaming
-// Usage: node serve.mjs <spec.json> [--port 0] [--host 127.0.0.1] [--driver queue|claude] [--resume <id>] [--no-fork] [--no-theme] [--open]
-import { createServer } from 'node:http';
+// smyw Live Reverse-Proxy & Patch Review Server
+// Reserves /__smyw/* for the review shell, patch assets, and Live Bridge API,
+// and transparently reverse-proxies the target project (HTTP/HTTPS dev server or local static dir)
+// on all other paths without modifying project source code.
+//
+// Usage:
+//   node serve.mjs <plan.json|dir> [--target http://localhost:3000|./app] [--port 0] [--host 127.0.0.1] [--open] [--check]
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { randomBytes } from 'node:crypto';
-import { writeFileSync, appendFileSync, mkdirSync, unlinkSync, existsSync, watch } from 'node:fs';
-import { dirname, resolve, join, basename } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { buildPreview, loadSpecData, archiveSpec, findProjectRoot } from './build.mjs';
-import { specHash } from './lib.mjs';
+import { loadPlan, stableKey } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const MAX_BODY = 5 * 1024 * 1024;
+const assetsDir = join(here, '..', 'assets');
 
-function usage(code) {
-  console.log([
-    '用法: node serve.mjs <spec.json> [选项]',
-    '  --port <n>            监听端口（默认 0，随机空闲端口）',
-    '  --host <addr>         监听地址（默认 127.0.0.1）',
-    '  --driver <name>       驱动：queue（默认，配合 bridge.mjs 由当前对话或 Subagent 接单）| claude',
-    '  --resume <sessionId>  claude 驱动下继承的会话 ID（默认首次自动 --fork-session）',
-    '  --no-fork             claude 驱动下直接续聊不 fork',
-    '  --claude-bin <path>   claude CLI 路径（默认 claude）',
-    '  --cwd <dir>           claude 驱动的工作目录（默认自动定位项目根）',
-    '  --no-theme            跳过项目主题提取',
-    '  --open                启动后尝试用默认浏览器打开',
-  ].join('\n'));
-  process.exit(code);
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ico': 'image/x-icon'
+};
+
+function escJson(o) {
+  return JSON.stringify(o).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+function escapeHtml(s) {
+  return String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 }
 
-function nowIso() { return new Date().toISOString(); }
-function uid(pfx) { return pfx + '-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex'); }
+// Preserves non-UTF-8 (e.g. GBK) byte sequences by doing ASCII tag insertion in latin1,
+// and targets the LAST </body> so inline JS strings containing "</body>" aren't broken.
+function injectIntoHtmlBuffer(buf, injectTag) {
+  const str = buf.toString('latin1');
+  const tag = '\n' + injectTag + '\n';
+  const lower = str.toLowerCase();
+  let idx = lower.lastIndexOf('</body>');
+  if (idx < 0) idx = lower.lastIndexOf('</html>');
+  const out = idx >= 0 ? (str.slice(0, idx) + tag + str.slice(idx)) : (str + tag);
+  return Buffer.from(out, 'latin1');
+}
 
-function readJsonBody(req) {
-  return new Promise((resolveBody, rejectBody) => {
+function safeDecode(s) {
+  try { return decodeURIComponent(s); } catch { return null; }
+}
+
+function readBody(req) {
+  return new Promise((res, rej) => {
     const chunks = [];
-    let size = 0;
-    let done = false;
-    req.on('data', (c) => {
-      if (done) return;
-      size += c.length;
-      if (size > MAX_BODY) {
-        done = true;
-        const err = new Error('请求体过大（超过 5 MB）');
-        err.status = 413;
-        rejectBody(err);
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (done) return;
-      done = true;
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) { resolveBody({}); return; }
-      try { resolveBody(JSON.parse(raw)); }
-      catch (e) { const err = new Error('无效 JSON：' + e.message); err.status = 400; rejectBody(err); }
-    });
-    req.on('error', (err) => { if (!done) { done = true; rejectBody(err); } });
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => res(Buffer.concat(chunks)));
+    req.on('error', rej);
   });
 }
 
-function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
+function sendJson(res, status, obj) {
+  if (res.headersSent) return;
+  const buf = Buffer.from(JSON.stringify(obj), 'utf8');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Length': Buffer.byteLength(body)
+    'Content-Length': buf.length
   });
-  res.end(body);
+  res.end(buf);
 }
 
 function openBrowser(url) {
   try {
-    const cmd = process.platform === 'darwin' ? 'open' : (process.platform === 'win32' ? 'cmd' : 'xdg-open');
+    const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
     const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
-    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
-    child.unref();
-  } catch { /* ignore */ }
+    spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
+  } catch {}
 }
 
-export async function startLiveServer(opts) {
-  const specPath = resolve(opts.specPath);
-  const specDir = dirname(specPath);
-  const specName = basename(specPath);
+export async function startLiveServer(opts = {}) {
+  const loaded = loadPlan(opts.planPath);
+  if (loaded.errors.length) {
+    const err = new Error('plan.json 校验失败：\n' + loaded.errors.map((e) => '  ✖ ' + e).join('\n'));
+    err.code = 'INVALID_PLAN';
+    throw err;
+  }
+
+  let currentPlan = loaded.plan;
+  const planPath = loaded.planPath;
+  const planDir = loaded.planDir;
+  const planKey = stableKey(currentPlan.id || planPath);
+  const liveFile = join(planDir, '.live.json');
+  const inboxDir = join(planDir, '.live-inbox');
+  const logFile = join(planDir, '.live-log.md');
+  const editsFile = join(planDir, '.smyw-edits.json');
+  const token = randomBytes(16).toString('hex');
   const host = opts.host || '127.0.0.1';
   const port = Number(opts.port) || 0;
   const driver = opts.driver === 'claude' ? 'claude' : 'queue';
-  const noTheme = !!opts.noTheme;
   const claudeBin = opts.claudeBin || 'claude';
-  const cwd = resolve(opts.cwd || findProjectRoot(specDir) || specDir);
-  const token = opts.token || randomBytes(16).toString('hex');
-  const liveFile = join(specDir, '.live.json');
-  const inboxDir = join(specDir, '.inbox');
-  const logFile = join(specDir, '.live-log.md');
-  mkdirSync(inboxDir, { recursive: true });
-  if (!existsSync(logFile)) {
-    writeFileSync(logFile, '# smyw Live Session Log\n\n');
-  }
+  const cwd = opts.cwd ? resolve(opts.cwd) : process.cwd();
+  let claudeSessionId = opts.resume || null;
+  let claudeNeedsFork = !opts.noFork && !!claudeSessionId;
+  let activeClaudeProc = null;
+  let activeStreamId = null;
+  let activeStreamText = '';
 
-  function compactText(s, max = 140) {
-    const t = String(s || '').replace(/\s+/g, ' ').trim();
-    return t.length > max ? t.slice(0, max - 1) + '…' : t;
-  }
-  function appendLog(line) {
-    try { appendFileSync(logFile, line + '\n'); } catch { /* non-fatal */ }
-  }
-  function saveRequestFile(item) {
-    const reqPath = join(inboxDir, item.id + '.json');
-    try {
-      const payload = Object.assign({}, item, { specPath, logFile, reqFile: reqPath });
-      writeFileSync(reqPath, JSON.stringify(payload, null, 2) + '\n');
-      return reqPath;
-    } catch {
-      return null;
-    }
-  }
-  function formatWaitResponse(item, brief) {
-    if (!brief) return { event: 'message', item };
-    const parts = [];
-    if (item.context && item.context.id) parts.push('@#' + item.context.id);
-    if (item.text) parts.push(compactText(item.text, 80));
-    const extras = [];
-    if (item.opsCount > 0) extras.push('+' + item.opsCount + '画布修改');
-    if (item.commentsCount > 0) extras.push('+' + item.commentsCount + '批注');
-    if (extras.length) parts.push('(' + extras.join(' ') + ')');
-    return {
-      event: 'message',
-      kind: item.kind,
-      reqFile: item.reqFile || null,
-      preview: parts.join(' ') || (item.kind === 'approve' ? '用户已确认方案' : '新消息')
-    };
-  }
-
-  // Initial load & validation
-  let curData = loadSpecData(specPath, { quiet: !!opts.quiet });
-  if (curData.errors.length) {
-    const err = new Error('spec 校验失败：\n' + curData.errors.join('\n'));
-    err.errors = curData.errors;
-    throw err;
-  }
-  archiveSpec(specPath, curData.raw, curData.spec, true);
-  let lastSpecHash = specHash(curData.spec);
-  let lastSpecVersion = Number(curData.spec.version) || 1;
-
-  // Live session state
-  let claudeSessionId = opts.resume ? String(opts.resume) : null;
-  let claudeNeedsFork = !!(claudeSessionId && opts.fork !== false);
-  let closed = false;
+  let rev = 1;
+  let lastVersion = Number(currentPlan.version) || 1;
+  let activeBaseVersion = lastVersion;
+  let activeEditIds = new Set();
+  let activeHadPlanEdits = false;
   let busy = false;
   let busyStatus = '';
   let approved = false;
-  let agentPickedUp = false;
   let lastAgentSeenAt = 0;
-  let activeStreamId = null;
-  let activeStreamText = '';
-  let activeBaseVersion = lastSpecVersion;
-  let activeClaudeProc = null;
-
+  let agentPickedUp = false;
   const messages = [];
-  const sseClients = new Set();
   const pendingInbox = [];
   const waiters = [];
+  const sseClients = new Set();
+
+  function loadSavedEdits() {
+    if (!existsSync(editsFile)) return { exists: false, ops: [], planEdits: null };
+    try {
+      const parsed = JSON.parse(readFileSync(editsFile, 'utf8'));
+      return {
+        exists: true,
+        ops: Array.isArray(parsed.ops) ? parsed.ops : [],
+        planEdits: parsed.planEdits && typeof parsed.planEdits === 'object' ? parsed.planEdits : null
+      };
+    } catch { return { exists: false, ops: [], planEdits: null }; }
+  }
+  function saveDiskEdits(data) {
+    try {
+      writeFileSync(editsFile, JSON.stringify({
+        format: 'smyw-edit@1',
+        updatedAt: new Date().toISOString(),
+        ops: Array.isArray(data.ops) ? data.ops : [],
+        planEdits: data.planEdits && typeof data.planEdits === 'object' ? data.planEdits : null
+      }, null, 2) + '\n');
+      return true;
+    } catch { return false; }
+  }
+
+  function absorbEdits(ids, clearPlanEdits = false) {
+    if (!ids.length && !clearPlanEdits) return ids;
+    const cur = loadSavedEdits();
+    const set = new Set(ids);
+    cur.ops = cur.ops.filter((op) => !set.has(String(op?.id)));
+    if (clearPlanEdits) cur.planEdits = null;
+    if (!saveDiskEdits(cur)) return [];
+    broadcast('edits_absorbed', { ids, clearPlanEdits });
+    return ids;
+  }
+
+  function absorbActiveEdits(version) {
+    if (version === activeBaseVersion) return [];
+    return absorbEdits([...activeEditIds], activeHadPlanEdits);
+  }
+
+  function startTurn(item) {
+    activeBaseVersion = lastVersion;
+    // A disk write can precede both pickup and the debounced watcher.
+    try {
+      const next = loadPlan(planPath);
+      if (!next.errors.length) activeBaseVersion = Number(next.plan.version) || lastVersion;
+    } catch {}
+    activeEditIds = new Set(item.editIds || []);
+    activeHadPlanEdits = !!item.hasPlanEdits;
+    busy = true;
+  }
+
+  function getTarget() {
+    const raw = opts.target || currentPlan.target || '';
+    if (!raw) return { kind: 'none' };
+    if (/^https?:\/\//i.test(raw)) return { kind: 'http', url: new URL(raw) };
+    return { kind: 'dir', dir: resolve(planDir, raw) };
+  }
 
   function isAgentConnected() {
     if (driver === 'claude') return true;
@@ -173,138 +192,39 @@ export async function startLiveServer(opts) {
     return lastAgentSeenAt > 0 && (Date.now() - lastAgentSeenAt) < 15000;
   }
 
-  function agentStatePayload() {
-    return {
-      driver,
-      agentConnected: isAgentConnected(),
-      busy,
-      busyStatus,
-      approved,
-      version: lastSpecVersion,
-      pendingCount: pendingInbox.length
-    };
-  }
-
-  function broadcast(event, data) {
-    const payload = 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
-    for (const res of sseClients) {
-      try { res.write(payload); } catch { sseClients.delete(res); }
-    }
-  }
-
-  function broadcastAgentState() {
-    broadcast('agent-state', agentStatePayload());
-  }
-
-  function reloadFromDisk({ writeHtml = false, forceBroadcast = false } = {}) {
-    let next;
-    try {
-      next = loadSpecData(specPath, { quiet: true });
-    } catch (e) {
-      return { ok: false, errors: [e.message] };
-    }
-    if (next.errors.length) return { ok: false, errors: next.errors };
-    const nextHash = specHash(next.spec);
-    const nextVer = Number(next.spec.version) || 1;
-    const changed = nextHash !== lastSpecHash;
-    const prevVer = lastSpecVersion;
-    if (changed || forceBroadcast) {
-      archiveSpec(specPath, next.raw, next.spec, true);
-      // Reload once more so versions array includes any freshly archived file cleanly
-      const fresh = loadSpecData(specPath, { quiet: true });
-      curData = fresh.errors.length ? next : fresh;
-      lastSpecHash = nextHash;
-      lastSpecVersion = nextVer;
-      if (writeHtml) {
-        try {
-          const built = buildPreview(specPath, { noTheme, quiet: true });
-          if (built.html) writeFileSync(join(specDir, 'preview.html'), built.html);
-        } catch { /* non-fatal */ }
-      }
-      broadcast('spec-updated', {
-        spec: curData.spec,
-        versions: curData.versions,
-        version: nextVer,
-        previousVersion: prevVer,
-        summary: curData.summary
-      });
-      broadcastAgentState();
-      return { ok: true, changed: true, previousVersion: prevVer, version: nextVer, data: curData };
-    }
-    return { ok: true, changed: false, previousVersion: prevVer, version: nextVer, data: curData };
-  }
-
-  function wakeWaiter(item) {
-    while (waiters.length) {
-      const w = waiters.shift();
-      if (w.timer) clearTimeout(w.timer);
-      if (w.res.writableEnded) continue;
-      lastAgentSeenAt = Date.now();
-      agentPickedUp = item.kind === 'chat';
-      if (item.kind === 'chat') {
-        busyStatus = 'Agent 已接单，处理中…';
-        broadcastAgentState();
-      }
-      sendJson(w.res, 200, formatWaitResponse(item, w.brief));
-      return true;
-    }
-    pendingInbox.push(item);
-    return false;
-  }
-
-  function saveFeedbackFile(item) {
-    if (!item.feedbackMarkdown) return null;
-    const fname = 'feedback-v' + (item.baseVersion || lastSpecVersion) + '-live-' + item.id.slice(-6) + '.md';
-    const fpath = join(specDir, fname);
-    try {
-      writeFileSync(fpath, item.feedbackMarkdown);
-      return fpath;
-    } catch {
-      return null;
-    }
-  }
-
   function buildClaudePrompt(item) {
-    const applyScript = join(here, 'apply-feedback.mjs');
-    const buildScript = join(here, 'build.mjs');
     const lines = [
-      '你正在作为 smyw 实时预览助手，响应用户在浏览器原型画布里发来的修改意见。',
+      '你正在作为 smyw 实时预览助手，响应用户在浏览器评审画布里发来的修改意见或直接编辑操作。',
       '',
-      `- 当前 spec 文件：${specPath}（当前版本 v${lastSpecVersion}）`,
-      `- apply-feedback 脚本：${applyScript}`,
-      `- build 脚本：${buildScript}`,
+      `- 当前 plan 文件：${planPath}（当前版本 v${activeBaseVersion}）`,
+      `- 本轮用户指令文件：${item.reqFile}`
     ];
-    if (item.context && (item.context.where || item.context.id)) {
-      lines.push(`- 用户当前选中元素：${item.context.where || ''}${item.context.id ? ' (#' + item.context.id + ')' : ''}${item.context.page ? ' [页面: ' + item.context.page + ']' : ''}`);
+    if (item.editsFile) {
+      lines.push(`- 用户在画布上做的结构化编辑操作 JSON（smyw-edit@1）：${item.editsFile}（共 ${item.editCount} 条净操作）`);
     }
-    if (item.feedbackFile) {
-      lines.push(`- 用户在画布上还有未应用的直接修改/批注，已保存到：${item.feedbackFile}`);
-      if (item.opsCount > 0) {
-        lines.push(`  请先运行：node "${applyScript}" "${item.feedbackFile}" "${specPath}" 应用结构补丁，再处理下面的文字需求。`);
-      } else {
-        lines.push('  请一并查看并落实其中的批注或整体意见。');
-      }
+    if (item.context && item.context.label) {
+      const ctxLoc = [item.context.page ? `page=${item.context.page}` : '', item.context.panel ? `panel=${item.context.panel}` : '', item.context.selector || item.context.id || ''].filter(Boolean).join(', ');
+      lines.push(`- 当前选中目标：${item.context.label} (${ctxLoc})`);
     }
-    lines.push('', '用户消息：', item.text || '（无文字）', '', '处理要求：');
-    lines.push('1. 如用户只是提问或讨论方案，可以直接结合代码和 spec 回答，无需改 spec.json。');
-    lines.push('2. 如需修改原型：精确编辑 spec.json（保持已有节点 id 稳定、version 递增 +1、写一句简短的 versionNote），然后运行：');
-    lines.push(`   node "${buildScript}" "${specPath}"`);
-    lines.push('   确保校验通过（无 ✖ 错误）。');
-    lines.push('3. 最后用简洁中文回复用户：改了什么 / 回答了什么，无需粘贴整份 JSON。');
+    lines.push('', '用户消息：', item.text || '（用户提交了画布直接编辑操作，无额外文字）', '', '处理要求：');
+    lines.push('1. 如用户只是提问或讨论方案，直接结合代码与 plan.json 回答。');
+    lines.push('2. 如需修改原型：只修改 .smyw 方案目录下的 plan.json（version 递增 +1）与 patches/*.js / patches/*.css，绝对不要修改原项目源码。');
+    lines.push('3. 最后用简洁中文回复用户改了什么。');
     return lines.join('\n');
   }
 
   function runClaudeTurn(item) {
+    startTurn(item);
     const prompt = buildClaudePrompt(item);
     const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
     if (claudeSessionId) {
       args.push('--resume', claudeSessionId);
       if (claudeNeedsFork) args.push('--fork-session');
     }
-    activeStreamId = uid('msg');
+    activeStreamId = 'msg-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex');
     activeStreamText = '';
-    busyStatus = claudeSessionId ? '正在调用分叉会话处理…' : 'Agent 思考中…';
-    broadcastAgentState();
+    busyStatus = claudeSessionId ? '正在调用 Claude 分叉会话处理…' : 'Claude 思考中…';
+    broadcastAgentStatus();
 
     const child = spawn(claudeBin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     activeClaudeProc = child;
@@ -333,7 +253,7 @@ export async function startLiveServer(opts) {
           pushDelta(inner.delta.text);
         } else if (inner.type === 'content_block_start' && inner.content_block && inner.content_block.type === 'tool_use') {
           busyStatus = '正在调用 ' + (inner.content_block.name || '工具') + '…';
-          broadcastAgentState();
+          broadcastAgentStatus();
         }
         return;
       }
@@ -341,7 +261,7 @@ export async function startLiveServer(opts) {
         for (const blk of ev.message.content) {
           if (blk && blk.type === 'tool_use') {
             busyStatus = '正在执行 ' + (blk.name || '工具') + '…';
-            broadcastAgentState();
+            broadcastAgentStatus();
           } else if (blk && blk.type === 'text' && blk.text) {
             if (!activeStreamText) pushDelta(blk.text);
             else if (blk.text.startsWith(activeStreamText) && blk.text.length > activeStreamText.length) {
@@ -351,9 +271,7 @@ export async function startLiveServer(opts) {
         }
         return;
       }
-      if (ev.type === 'result' && typeof ev.result === 'string') {
-        finalResultText = ev.result;
-      }
+      if (ev.type === 'result' && typeof ev.result === 'string') finalResultText = ev.result;
     };
 
     child.stdout.on('data', (chunk) => {
@@ -367,457 +285,668 @@ export async function startLiveServer(opts) {
     child.stderr.on('data', (chunk) => { stderrBuf += chunk.toString('utf8'); });
 
     const finish = (errMsg) => {
+      if (activeClaudeProc !== child) return;
       activeClaudeProc = null;
       if (buf.trim()) handleLine(buf);
-      const reloadRes = reloadFromDisk({ writeHtml: true });
-      const text = errMsg || activeStreamText.trim() || finalResultText.trim() || (reloadRes.changed ? ('已更新方案至 v' + reloadRes.version + '。') : '已完成处理。');
+      busy = false;
+      const reloadRes = reloadFromDisk('claude', errMsg ? undefined : absorbActiveEdits);
+      activeEditIds.clear();
+      activeHadPlanEdits = false;
+      const text = errMsg || activeStreamText.trim() || finalResultText.trim() || (reloadRes.changed ? (`已更新方案至 v${reloadRes.version}。`) : '已完成处理。');
       const msg = {
-        id: activeStreamId || uid('msg'),
+        id: activeStreamId || ('msg-' + Date.now().toString(36)),
         role: errMsg ? 'system' : 'assistant',
         text,
-        ts: nowIso(),
+        ts: new Date().toISOString(),
         error: !!errMsg
       };
-      if (reloadRes.ok && (reloadRes.changed || lastSpecVersion !== activeBaseVersion)) {
+      if (reloadRes.ok && reloadRes.version !== activeBaseVersion) {
         msg.versionFrom = activeBaseVersion;
-        msg.versionTo = lastSpecVersion;
+        msg.versionTo = reloadRes.version;
       }
       messages.push(msg);
-      appendLog('  - Agent' + (msg.versionTo != null ? (' (v' + msg.versionFrom + '→v' + msg.versionTo + ')') : '') + '：' + compactText(text, 180));
+      appendLog(`## [AGENT ${msg.ts}]\n${text}\n`);
       activeStreamId = null;
       activeStreamText = '';
-      busy = false;
       busyStatus = '';
-      broadcast('message', { message: msg });
-      broadcastAgentState();
+      broadcast('chat_message', msg);
+      // Approval notifications are delivered through the bridge.
+      const nextChat = pendingInbox.findIndex((item) => item.kind === 'chat');
+      if (nextChat >= 0) {
+        runClaudeTurn(pendingInbox.splice(nextChat, 1)[0]);
+      } else {
+        const next = pendingInbox.shift();
+        if (next && !wakeWaiter(next)) pendingInbox.unshift(next);
+        broadcastAgentStatus();
+      }
     };
 
-    child.on('error', (err) => {
-      finish('无法启动 claude CLI（' + claudeBin + '）：' + err.message);
-    });
+    child.on('error', (err) => finish(`无法启动 claude CLI（${claudeBin}）：${err.message}`));
     child.on('close', (code) => {
       if (code === 0) finish(null);
-      else finish('claude 执行失败（退出码 ' + code + '）' + (stderrBuf.trim() ? '：' + stderrBuf.trim().slice(0, 300) : ''));
+      else finish(`claude 执行失败（退出码 ${code}）${stderrBuf.trim() ? '：' + stderrBuf.trim().slice(0, 280) : ''}`);
     });
   }
 
-  // Watch spec.json on disk for automatic hot reload
-  let watchTimer = null;
-  let fsWatcher = null;
-  try {
-    fsWatcher = watch(specDir, (_evType, fname) => {
-      if (fname && String(fname) !== specName) return;
-      clearTimeout(watchTimer);
-      watchTimer = setTimeout(() => {
-        if (!closed) reloadFromDisk({ writeHtml: false });
-      }, 250);
-    });
-  } catch { /* watcher optional on exotic filesystems */ }
-
-  let boundPort = port;
-  function isAllowedOrigin(req) {
-    const origin = req.headers.origin;
-    if (!origin) return true;
-    const allowed = new Set([
-      'http://127.0.0.1:' + boundPort,
-      'http://localhost:' + boundPort,
-      'http://[::1]:' + boundPort
-    ]);
-    return allowed.has(origin);
+  function broadcast(event, data) {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try { res.write(payload); } catch { sseClients.delete(res); }
+    }
   }
-  function isAuthorized(req, urlObj) {
-    return req.headers['x-smyw-token'] === token || urlObj.searchParams.get('token') === token;
+
+  function broadcastAgentStatus() {
+    broadcast('agent_status', {
+      agentConnected: isAgentConnected(),
+      busy,
+      busyStatus,
+      approved,
+      version: lastVersion,
+      pendingCount: pendingInbox.length
+    });
+  }
+
+  function appendLog(line) {
+    try {
+      const prev = existsSync(logFile) ? readFileSync(logFile, 'utf8') : `# smyw Live Log: ${currentPlan.title || ''}\n\n`;
+      writeFileSync(logFile, prev + line + '\n');
+    } catch {}
+  }
+
+  function wakeWaiter(item) {
+    while (waiters.length) {
+      const w = waiters.shift();
+      if (w.done) continue;
+      w.done = true;
+      if (w.timer) clearTimeout(w.timer);
+      if (w.res.destroyed || w.res.writableEnded || w.res.socket?.destroyed) continue;
+      try {
+        sendJson(w.res, 200, { ok: true, item });
+      } catch {
+        w.res.destroy();
+        pendingInbox.unshift(item);
+        agentPickedUp = false;
+        busy = true;
+        busyStatus = '已入队，等待 Agent 接单…';
+        broadcastAgentStatus();
+        return true;
+      }
+      agentPickedUp = true;
+      lastAgentSeenAt = Date.now();
+      startTurn(item);
+      busyStatus = 'Agent 已收到消息，正在修改方案…';
+      broadcastAgentStatus();
+      return true;
+    }
+    return false;
+  }
+
+  // Watch ONLY plan.json and referenced patch/css/html files (never target app/node_modules)
+  const watchedMap = new Map();
+  let watchDebounce = null;
+  function scheduleReload(reason) {
+    clearTimeout(watchDebounce);
+    watchDebounce = setTimeout(() => {
+      if (!reloadFromDisk(reason).ok) syncWatchers();
+    }, 140);
+  }
+  function syncWatchers() {
+    const wanted = new Set([planPath]);
+    for (const pg of Array.isArray(currentPlan.pages) ? currentPlan.pages : []) {
+      if (pg && pg.patch) wanted.add(resolve(planDir, pg.patch));
+      if (pg && pg.css) wanted.add(resolve(planDir, pg.css));
+      if (pg && pg.html) wanted.add(resolve(planDir, pg.html));
+    }
+    for (const [f, w] of watchedMap.entries()) {
+      if (!wanted.has(f)) { try { w.close(); } catch {} watchedMap.delete(f); }
+    }
+    for (const f of wanted) {
+      if (watchedMap.has(f) || !existsSync(f)) continue;
+      try {
+        const w = watch(f, (eventType) => {
+          if (eventType === 'rename') {
+            w.close();
+            watchedMap.delete(f);
+          }
+          scheduleReload('file:' + f);
+        });
+        w.on('error', () => {});
+        watchedMap.set(f, w);
+      } catch {}
+    }
+  }
+
+  function reloadFromDisk(reason = 'watch', beforeUpdate) {
+    let next;
+    try { next = loadPlan(planPath); } catch (e) {
+      broadcast('plan_error', { errors: [e.message] });
+      return { ok: false, changed: false, version: lastVersion, errors: [e.message] };
+    }
+    if (next.errors.length) {
+      broadcast('plan_error', { errors: next.errors });
+      return { ok: false, changed: false, version: lastVersion, errors: next.errors };
+    }
+    const nextVer = Number(next.plan.version) || lastVersion;
+    beforeUpdate?.(nextVer);
+    currentPlan = next.plan;
+    lastVersion = nextVer;
+    rev++;
+    syncWatchers();
+    broadcast('plan_updated', {
+      plan: currentPlan, rev, version: nextVer, reason,
+      inflightEditIds: busy ? [...activeEditIds] : []
+    });
+    return { ok: true, changed: true, version: nextVer, rev, errors: [] };
+  }
+
+  syncWatchers();
+
+  function checkToken(req, urlObj) {
+    const h = req.headers['x-smyw-token'] || urlObj.searchParams.get('token') || '';
+    return h === token;
+  }
+
+  function buildInjectTag(urlObj) {
+    const side = urlObj.searchParams.get('__smyw_side') || '';
+    const pageId = urlObj.searchParams.get('__smyw_page') || '';
+    const panelId = urlObj.searchParams.get('__smyw_panel') || '';
+    const diff = urlObj.searchParams.get('__smyw_diff') || '1';
+    const present = urlObj.searchParams.get('__smyw_present') === '1' ? '&present=1' : '';
+    const pg = (currentPlan.pages || []).find((p) => p.id === pageId);
+    const hasPatch = side === 'after' && pg && pg.patch ? '1' : '0';
+    const hasCss = side === 'after' && pg && pg.css ? '1' : '0';
+    const panelQs = panelId ? `&panel=${encodeURIComponent(panelId)}` : '';
+    return `<script src="/__smyw/inject.js?side=${encodeURIComponent(side)}&page=${encodeURIComponent(pageId)}&diff=${encodeURIComponent(diff)}&patch=${hasPatch}&css=${hasCss}${panelQs}${present}&v=${rev}"></script>`;
+  }
+
+  function serveLocalFile(res, filePath, injectTag) {
+    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+      res.writeHead(404); res.end('Not found'); return;
+    }
+    const ext = extname(filePath).toLowerCase();
+    const mime = MIME[ext] || 'application/octet-stream';
+    const raw = readFileSync(filePath);
+    const buf = ext === '.html' && injectTag ? injectIntoHtmlBuffer(raw, injectTag) : raw;
+    res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store', 'Content-Length': buf.length });
+    res.end(buf);
+  }
+
+  let boundPort = 0;
+
+  function proxyToUpstream(req, res, urlObj, targetUrl) {
+    const cleanUrl = new URL(urlObj.pathname + urlObj.search, targetUrl);
+    ['__smyw_side', '__smyw_page', '__smyw_panel', '__smyw_diff', '__smyw_present', '__smyw_v'].forEach((k) => cleanUrl.searchParams.delete(k));
+    const isHttps = targetUrl.protocol === 'https:';
+    const reqFn = isHttps ? httpsRequest : httpRequest;
+
+    const headers = Object.assign({}, req.headers, {
+      host: targetUrl.host,
+      origin: targetUrl.origin
+    });
+    delete headers['accept-encoding'];
+    delete headers['if-none-match'];
+    delete headers['if-modified-since'];
+
+    const proxyOrigin = `http://${host}:${boundPort}`;
+
+    const upReq = reqFn({
+      protocol: targetUrl.protocol,
+      hostname: targetUrl.hostname,
+      port: targetUrl.port || (isHttps ? 443 : 80),
+      method: req.method,
+      path: cleanUrl.pathname + cleanUrl.search,
+      headers
+    }, (upRes) => {
+      const outHeaders = Object.assign({}, upRes.headers);
+      // Strip iframe-blocking headers
+      delete outHeaders['x-frame-options'];
+      delete outHeaders['content-security-policy'];
+      delete outHeaders['content-security-policy-report-only'];
+
+      // Rewrite Location redirects & Set-Cookie Domain so auth flows stay inside the proxy
+      if (outHeaders.location && String(outHeaders.location).startsWith(targetUrl.origin)) {
+        outHeaders.location = proxyOrigin + String(outHeaders.location).slice(targetUrl.origin.length);
+      }
+      if (outHeaders['set-cookie']) {
+        const list = Array.isArray(outHeaders['set-cookie']) ? outHeaders['set-cookie'] : [outHeaders['set-cookie']];
+        outHeaders['set-cookie'] = list.map((c) => String(c).replace(/;\s*domain=[^;]+/gi, '').replace(/;\s*secure\b/gi, ''));
+      }
+
+      const ct = String(upRes.headers['content-type'] || '').toLowerCase();
+      const status = upRes.statusCode || 200;
+      const isHtml = ct.includes('text/html');
+      const isEncoded = !!upRes.headers['content-encoding'];
+      const isIframeFetch = urlObj.searchParams.has('__smyw_side') || req.headers['sec-fetch-dest'] === 'iframe';
+      const shouldInject = isHtml && isIframeFetch && !isEncoded && req.method !== 'HEAD' && status !== 204 && status !== 304;
+
+      if (shouldInject) {
+        const chunks = [];
+        upRes.on('data', (c) => chunks.push(c));
+        upRes.on('end', () => {
+          if (res.headersSent) return;
+          const buf = injectIntoHtmlBuffer(Buffer.concat(chunks), buildInjectTag(urlObj));
+          delete outHeaders['transfer-encoding'];
+          outHeaders['content-length'] = String(buf.length);
+          outHeaders['cache-control'] = 'no-store';
+          res.writeHead(status, outHeaders);
+          res.end(buf);
+        });
+      } else {
+        if (!res.headersSent) res.writeHead(status, outHeaders);
+        upRes.pipe(res);
+      }
+    });
+
+    upReq.on('error', (err) => {
+      if (res.headersSent) { try { res.destroy(); } catch {} return; }
+      res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<div style="font-family:sans-serif;padding:32px;color:#b91c1c"><h3>无法连接到目标项目：${escapeHtml(targetUrl.origin)}</h3><p>${escapeHtml(err.message)}</p><p>请确认目标开发服务器已经启动。</p></div>`);
+    });
+    res.on('close', () => { if (!res.writableEnded) upReq.destroy(); });
+    req.pipe(upReq);
   }
 
   const server = createServer(async (req, res) => {
-    const urlObj = new URL(req.url || '/', 'http://' + host + ':' + boundPort);
-    const pathname = urlObj.pathname;
+    try {
+      const urlObj = new URL(req.url || '/', `http://${host}`);
+      const p = urlObj.pathname;
 
-    // Main HTML preview
-    if (req.method === 'GET' && (pathname === '/' || pathname === '/preview.html')) {
-      try {
-        const built = buildPreview(specPath, {
-          noTheme,
-          quiet: true,
-          liveConfig: {
-            enabled: true,
-            token,
-            driver,
-            specFile: specName,
-            version: lastSpecVersion,
-            resumed: !!claudeSessionId
-          }
-        });
-        if (built.errors.length || !built.html) {
-          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('spec 校验失败：\n' + built.errors.join('\n'));
-          return;
-        }
-        curData = built;
-        lastSpecHash = specHash(built.spec);
-        lastSpecVersion = Number(built.spec.version) || 1;
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store'
-        });
-        res.end(built.html);
-      } catch (e) {
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('加载预览失败：' + e.message);
-      }
-      return;
-    }
-
-    // All /api/* require auth token & local origin check
-    if (pathname.startsWith('/api/')) {
-      if (!isAllowedOrigin(req)) { sendJson(res, 403, { error: 'Forbidden origin' }); return; }
-      if (!isAuthorized(req, urlObj)) { sendJson(res, 401, { error: 'Unauthorized: missing or invalid X-SMYW-Token' }); return; }
-    }
-
-    // SSE stream
-    if (req.method === 'GET' && pathname === '/api/events') {
-      req.setTimeout(0);
-      res.setTimeout(0);
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no'
-      });
-      res.write('event: init\ndata: ' + JSON.stringify({
-        state: agentStatePayload(),
-        messages,
-        stream: activeStreamId ? { id: activeStreamId, text: activeStreamText } : null
-      }) + '\n\n');
-      sseClients.add(res);
-      const ping = setInterval(() => {
-        if (res.writableEnded) { clearInterval(ping); sseClients.delete(res); return; }
-        try { res.write(': ping\n\n'); } catch { clearInterval(ping); sseClients.delete(res); }
-      }, 15000);
-      req.on('close', () => { clearInterval(ping); sseClients.delete(res); });
-      return;
-    }
-
-    // Read current state
-    if (req.method === 'GET' && pathname === '/api/state') {
-      sendJson(res, 200, {
-        state: agentStatePayload(),
-        messages,
-        spec: curData.spec,
-        versions: curData.versions
-      });
-      return;
-    }
-
-    // User sends a chat message from the browser
-    if (req.method === 'POST' && pathname === '/api/chat') {
-      let body;
-      try { body = await readJsonBody(req); } catch (e) { sendJson(res, e.status || 400, { error: e.message }); return; }
-      const text = String(body.text || '').trim();
-      const hasEdits = !!(body.hasEdits || body.opsCount > 0 || body.commentsCount > 0);
-      if (!text && !hasEdits) { sendJson(res, 400, { error: '请输入修改意见或先在画布上做出修改/批注' }); return; }
-      if (busy) { sendJson(res, 409, { error: 'Agent 正在处理上一条请求，请稍候' }); return; }
-
-      const id = uid('req');
-      const userMsg = {
-        id,
-        role: 'user',
-        text: text || '请应用我在画布上做的修改与批注',
-        ts: nowIso(),
-        context: body.context || null,
-        opsCount: Number(body.opsCount) || 0,
-        commentsCount: Number(body.commentsCount) || 0
-      };
-      messages.push(userMsg);
-      activeBaseVersion = lastSpecVersion;
-      busy = true;
-      busyStatus = driver === 'claude' ? 'Agent 思考中…' : (waiters.length ? '已发送给 Agent，处理中…' : '已入队，等待 Agent 接单…');
-
-      const item = {
-        id,
-        kind: 'chat',
-        text: userMsg.text,
-        context: body.context || null,
-        hasEdits,
-        opsCount: userMsg.opsCount,
-        commentsCount: userMsg.commentsCount,
-        baseVersion: Number(body.baseVersion) || lastSpecVersion,
-        baseHash: body.baseHash || lastSpecHash,
-        feedbackMarkdown: typeof body.feedbackMarkdown === 'string' ? body.feedbackMarkdown : '',
-        patch: body.patch || null,
-        ts: userMsg.ts
-      };
-      if (hasEdits && item.feedbackMarkdown) {
-        item.feedbackFile = saveFeedbackFile(item);
-      }
-      item.reqFile = saveRequestFile(item);
-      item.logFile = logFile;
-      const ctxHint = item.context && item.context.id ? (' [@#' + item.context.id + ']') : '';
-      const edHint = hasEdits ? (' (+' + userMsg.opsCount + '改/' + userMsg.commentsCount + '批注)') : '';
-      appendLog('- [' + new Date().toTimeString().slice(0, 8) + '] 用户' + ctxHint + '：' + compactText(userMsg.text, 140) + edHint);
-
-      broadcast('message', { message: userMsg });
-      broadcastAgentState();
-
-      if (driver === 'claude') {
-        runClaudeTurn(item);
-      } else {
-        wakeWaiter(item);
-      }
-      sendJson(res, 202, { ok: true, id, state: agentStatePayload() });
-      return;
-    }
-
-    // User approves the proposal from the browser
-    if (req.method === 'POST' && pathname === '/api/approve') {
-      let body;
-      try { body = await readJsonBody(req); } catch (e) { sendJson(res, e.status || 400, { error: e.message }); return; }
-      approved = true;
-      const id = uid('approve');
-      const note = String(body.note || '').trim();
-      const sysMsg = {
-        id,
-        role: 'system',
-        kind: 'approve',
-        text: '✅ 已确认方案（v' + lastSpecVersion + '）' + (note ? '：' + note : '，已通知 Agent 可以开始实现。'),
-        ts: nowIso()
-      };
-      messages.push(sysMsg);
-      const item = {
-        id,
-        kind: 'approve',
-        text: note || '用户已确认当前方案，可以开始实现。',
-        version: lastSpecVersion,
-        hasEdits: !!(body.hasEdits || body.opsCount > 0 || body.commentsCount > 0),
-        opsCount: Number(body.opsCount) || 0,
-        commentsCount: Number(body.commentsCount) || 0,
-        baseVersion: Number(body.baseVersion) || lastSpecVersion,
-        baseHash: body.baseHash || lastSpecHash,
-        feedbackMarkdown: typeof body.feedbackMarkdown === 'string' ? body.feedbackMarkdown : '',
-        ts: sysMsg.ts
-      };
-      if (item.hasEdits && item.feedbackMarkdown) item.feedbackFile = saveFeedbackFile(item);
-      item.reqFile = saveRequestFile(item);
-      item.logFile = logFile;
-      appendLog('- [' + new Date().toTimeString().slice(0, 8) + '] ✅ 用户已确认方案（v' + lastSpecVersion + '）' + (note ? '：' + compactText(note, 100) : ''));
-      broadcast('message', { message: sysMsg });
-      broadcastAgentState();
-      if (driver === 'queue') wakeWaiter(item);
-      sendJson(res, 200, { ok: true, id, state: agentStatePayload() });
-      return;
-    }
-
-    // Bridge: agent/subagent long-polls for next message (timeout=0 waits indefinitely with zero polling)
-    if (req.method === 'GET' && pathname === '/api/bridge/wait') {
-      req.setTimeout(0);
-      res.setTimeout(0);
-      const rawTimeout = urlObj.searchParams.get('timeout');
-      const timeoutSec = rawTimeout === null || rawTimeout === '' ? 0 : Math.max(0, Number(rawTimeout) || 0);
-      const brief = urlObj.searchParams.get('brief') === '1' || urlObj.searchParams.get('brief') === 'true';
-      lastAgentSeenAt = Date.now();
-      if (pendingInbox.length) {
-        const item = pendingInbox.shift();
-        agentPickedUp = item.kind === 'chat';
-        if (item.kind === 'chat') busyStatus = 'Agent 已接单，处理中…';
-        broadcastAgentState();
-        sendJson(res, 200, formatWaitResponse(item, brief));
+      // 1. smyw Review Shell & Internal Assets (/__smyw/*)
+      if (p === '/__smyw' || p === '/__smyw/') {
+        const tpl = readFileSync(join(assetsDir, 'shell.html'), 'utf8');
+        const boot = { plan: currentPlan, rev, token, key: planKey, savedEdits: loadSavedEdits(), driver };
+        const html = tpl
+          .replace('__TITLE__', () => escapeHtml((currentPlan.title || 'smyw') + ' · 变更预览'))
+          .replace('__BOOT__', () => escJson(boot));
+        const buf = Buffer.from(html, 'utf8');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': buf.length });
+        res.end(buf);
         return;
       }
-      const entry = { res, brief, timer: null };
-      if (timeoutSec > 0) {
-        entry.timer = setTimeout(() => {
-          const i = waiters.indexOf(entry);
-          if (i >= 0) waiters.splice(i, 1);
+      if (p === '/__smyw/shell.css') return serveLocalFile(res, join(assetsDir, 'shell.css'));
+      if (p === '/__smyw/shell.js') return serveLocalFile(res, join(assetsDir, 'shell.js'));
+      if (p === '/__smyw/inject.js') return serveLocalFile(res, join(assetsDir, 'inject.js'));
+
+      // Page patch JS / CSS
+      const pm = /^\/__smyw\/patch\/([^/]+)\.(js|css)$/.exec(p);
+      if (pm) {
+        const pid = safeDecode(pm[1]);
+        if (pid === null) { res.writeHead(400); res.end('bad request'); return; }
+        const kind = pm[2];
+        const pg = (currentPlan.pages || []).find((x) => x.id === pid);
+        const rel = pg && (kind === 'js' ? pg.patch : pg.css);
+        if (!rel) { res.writeHead(404); res.end('no patch'); return; }
+        return serveLocalFile(res, resolve(planDir, rel));
+      }
+
+      // Standalone local HTML page
+      const lm = /^\/__smyw\/local\/([^/]+)$/.exec(p);
+      if (lm) {
+        const pid = safeDecode(lm[1]);
+        if (pid === null) { res.writeHead(400); res.end('bad request'); return; }
+        const pg = (currentPlan.pages || []).find((x) => x.id === pid);
+        if (!pg || !pg.html) { res.writeHead(404); res.end('no local page'); return; }
+        return serveLocalFile(res, resolve(planDir, pg.html), buildInjectTag(urlObj));
+      }
+
+      // 2. Live Agent Bridge API (/__smyw/api/*)
+      if (p.startsWith('/__smyw/api/')) {
+        if (!checkToken(req, urlObj)) return sendJson(res, 401, { ok: false, error: 'invalid token' });
+        const ep = p.slice('/__smyw/api'.length);
+
+        if (ep === '/state' && req.method === 'GET') {
+          return sendJson(res, 200, {
+            ok: true,
+            agentConnected: isAgentConnected(),
+            busy,
+            busyStatus,
+            approved,
+            version: lastVersion,
+            rev,
+            pendingCount: pendingInbox.length,
+            messages
+          });
+        }
+
+        if (ep === '/events' && req.method === 'GET') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache, no-transform',
+            'Connection': 'keep-alive'
+          });
+          res.write(`event: agent_status\ndata: ${JSON.stringify({ agentConnected: isAgentConnected(), busy, busyStatus, approved, version: lastVersion, pendingCount: pendingInbox.length })}\n\n`);
+          sseClients.add(res);
+          req.on('close', () => sseClients.delete(res));
+          return;
+        }
+
+        if (ep === '/edits' && req.method === 'GET') {
+          return sendJson(res, 200, Object.assign({ ok: true }, loadSavedEdits()));
+        }
+
+        if (ep === '/edits' && req.method === 'POST') {
+          let body = {};
+          try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}'); } catch {}
+          saveDiskEdits(body);
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (ep === '/chat' && req.method === 'POST') {
+          let body = {};
+          try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}'); } catch {}
+          const rawText = String(body.text || '').trim();
+          const edits = Array.isArray(body.edits) ? body.edits : [];
+          const hasPlanEdits = !!(body.planEdits && typeof body.planEdits === 'object');
+          if (!rawText && !edits.length && !hasPlanEdits && !body.feedbackMarkdown) {
+            return sendJson(res, 400, { ok: false, error: 'empty text and no edits' });
+          }
+          const displayText = rawText || `已提交 ${edits.length} 处画布直接编辑${hasPlanEdits ? '及流程/后端调整' : ''}，请按这些修改更新方案。`;
+
+          const msg = { id: 'msg-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex'), role: 'user', text: displayText, ts: new Date().toISOString() };
+          messages.push(msg);
+          broadcast('chat_message', msg);
+
+          mkdirSync(inboxDir, { recursive: true });
+          const itemId = 'req-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex');
+          const fname = `feedback-v${lastVersion}-${itemId.slice(-6)}.md`;
+          const reqFile = join(inboxDir, fname);
+          let editsFilePath = null;
+          if (edits.length || hasPlanEdits) {
+            editsFilePath = join(inboxDir, `edits-v${lastVersion}-${itemId.slice(-6)}.json`);
+            writeFileSync(editsFilePath, JSON.stringify({
+              format: 'smyw-edit@1',
+              plan: currentPlan.id || planKey,
+              base: { version: lastVersion, rev },
+              ops: edits,
+              planEdits: body.planEdits || null
+            }, null, 2) + '\n');
+          }
+          const mdLines = [
+            `# 用户修改指令 (${itemId})`,
+            `- 时间: ${msg.ts}`,
+            `- 当前版本: v${lastVersion}`,
+            body.context ? `- 选中对象: ${body.context.label || ''} (\`${body.context.selector || body.context.id || ''}\`, page=${body.context.page || ''}${body.context.panel ? `, panel=${body.context.panel}` : ''}, kind=${body.context.kind || 'node'})` : null,
+            editsFilePath ? `- 结构化画布编辑文件: ${editsFilePath}（共 ${edits.length} 条净操作）` : null,
+            '',
+            '## 用户消息',
+            displayText,
+            body.feedbackMarkdown ? '\n## 附带评审反馈汇总\n' + body.feedbackMarkdown : ''
+          ].filter((x) => x !== null).join('\n');
+          writeFileSync(reqFile, mdLines);
+          appendLog(`## [USER ${msg.ts}]\n${displayText}\n`);
+
+          const submittedEditIds = edits.map((o) => o && o.id ? String(o.id) : '').filter(Boolean);
+          const item = {
+            id: itemId,
+            kind: 'chat',
+            text: displayText,
+            context: body.context || null,
+            reqFile,
+            editsFile: editsFilePath,
+            editCount: edits.length,
+            editIds: submittedEditIds,
+            hasPlanEdits,
+            logFile,
+            baseVersion: lastVersion,
+            ts: msg.ts
+          };
+          if (driver === 'claude') {
+            if (activeClaudeProc) {
+              pendingInbox.push(item);
+              busyStatus = `Claude 处理中，另有 ${pendingInbox.length} 条消息排队…`;
+              broadcastAgentStatus();
+            } else {
+              runClaudeTurn(item);
+            }
+          } else if (!wakeWaiter(item)) {
+            pendingInbox.push(item);
+            busy = true;
+            if (!agentPickedUp) busyStatus = '已入队，等待 Agent 接单…';
+            broadcastAgentStatus();
+          }
+          return sendJson(res, 200, { ok: true, id: itemId, reqFile, editsFile: editsFilePath });
+        }
+
+        if (ep === '/approve' && req.method === 'POST') {
+          let body = {};
+          try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}'); } catch {}
+          approved = true;
+          const msg = { id: 'msg-' + Date.now().toString(36), role: 'system', text: '✓ 用户已确认方案，可以开始修改真实项目代码', ts: new Date().toISOString() };
+          messages.push(msg);
+          broadcast('chat_message', msg);
+          mkdirSync(inboxDir, { recursive: true });
+          const itemId = 'apr-' + Date.now().toString(36);
+          const reqFile = join(inboxDir, `approved-v${lastVersion}.md`);
+          writeFileSync(reqFile, `# 方案已确认 (v${lastVersion})\n\n${body.feedbackMarkdown || ''}\n`);
+          appendLog(`## [APPROVED ${msg.ts}] v${lastVersion}\n`);
+          const item = { id: itemId, kind: 'approve', text: '用户已确认方案，请开始实现代码', reqFile, logFile, baseVersion: lastVersion, ts: msg.ts };
+          if (activeClaudeProc || !wakeWaiter(item)) pendingInbox.push(item);
+          broadcastAgentStatus();
+          return sendJson(res, 200, { ok: true, approved: true });
+        }
+
+        if (ep === '/agent/next' && req.method === 'GET') {
           lastAgentSeenAt = Date.now();
-          if (!res.writableEnded) sendJson(res, 200, { event: 'timeout' });
-          broadcastAgentState();
-        }, timeoutSec * 1000);
-      }
-      waiters.push(entry);
-      req.on('close', () => {
-        if (entry.timer) clearTimeout(entry.timer);
-        const i = waiters.indexOf(entry);
-        if (i >= 0) waiters.splice(i, 1);
-        broadcastAgentState();
-      });
-      broadcastAgentState();
-      return;
-    }
+          if (!activeClaudeProc && pendingInbox.length) {
+            const item = pendingInbox.shift();
+            startTurn(item);
+            agentPickedUp = true;
+            busyStatus = 'Agent 已接单，正在处理…';
+            broadcastAgentStatus();
+            return sendJson(res, 200, { ok: true, item });
+          }
+          if (urlObj.searchParams.get('wait') !== '1') {
+            broadcastAgentStatus();
+            return sendJson(res, 200, { ok: true, item: null });
+          }
+          const timeoutSec = Number(urlObj.searchParams.get('timeout') || 0);
+          const waiter = { res, done: false, timer: null };
+          if (timeoutSec > 0) {
+            waiter.timer = setTimeout(() => {
+              if (waiter.done) return;
+              waiter.done = true;
+              sendJson(res, 200, { ok: true, item: null, timeout: true });
+            }, timeoutSec * 1000);
+          }
+          waiters.push(waiter);
+          broadcastAgentStatus();
+          req.on('close', () => {
+            waiter.done = true;
+            if (waiter.timer) clearTimeout(waiter.timer);
+            const idx = waiters.indexOf(waiter);
+            if (idx >= 0) waiters.splice(idx, 1);
+            broadcastAgentStatus();
+          });
+          return;
+        }
 
-    // Bridge: agent/subagent reports progress or streaming chunk
-    if (req.method === 'POST' && pathname === '/api/bridge/status') {
-      let body;
-      try { body = await readJsonBody(req); } catch (e) { sendJson(res, e.status || 400, { error: e.message }); return; }
-      lastAgentSeenAt = Date.now();
-      if (typeof body.text === 'string' && body.text.trim()) {
-        busyStatus = body.text.trim();
-        broadcastAgentState();
-      }
-      if (typeof body.delta === 'string' && body.delta) {
-        if (!activeStreamId) activeStreamId = uid('msg');
-        activeStreamText += body.delta;
-        broadcast('chunk', { id: activeStreamId, delta: body.delta });
-      }
-      sendJson(res, 200, { ok: true, state: agentStatePayload() });
-      return;
-    }
+        if (ep === '/agent/status' && req.method === 'POST') {
+          let body = {};
+          try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}'); } catch {}
+          lastAgentSeenAt = Date.now();
+          busy = true;
+          if (body.status) busyStatus = String(body.status);
+          if (body.delta) {
+            if (!activeStreamId) activeStreamId = 'msg-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex');
+            broadcast('chunk', { id: activeStreamId, delta: String(body.delta) });
+          }
+          broadcastAgentStatus();
+          return sendJson(res, 200, { ok: true });
+        }
 
-    // Bridge: agent/subagent sends final reply & triggers spec hot reload
-    if (req.method === 'POST' && pathname === '/api/bridge/reply') {
-      let body;
-      try { body = await readJsonBody(req); } catch (e) { sendJson(res, e.status || 400, { error: e.message }); return; }
-      lastAgentSeenAt = Date.now();
-      const doReload = body.reload !== false;
-      const reloadRes = doReload ? reloadFromDisk({ writeHtml: body.writeHtml !== false }) : { ok: true, changed: false, version: lastSpecVersion, previousVersion: lastSpecVersion };
-      const text = String(body.text || activeStreamText || '').trim() || (reloadRes.changed ? ('已更新方案至 v' + reloadRes.version + '。') : '已完成处理。');
-      const msg = {
-        id: activeStreamId || uid('msg'),
-        role: 'assistant',
-        text,
-        ts: nowIso()
-      };
-      if (reloadRes.ok && (reloadRes.changed || lastSpecVersion !== activeBaseVersion)) {
-        msg.versionFrom = activeBaseVersion;
-        msg.versionTo = lastSpecVersion;
-      } else if (body.versionFrom != null && body.versionTo != null) {
-        msg.versionFrom = Number(body.versionFrom);
-        msg.versionTo = Number(body.versionTo);
-      }
-      if (!reloadRes.ok && reloadRes.errors) {
-        msg.warnings = reloadRes.errors;
-      }
-      messages.push(msg);
-      appendLog('  - Agent' + (msg.versionTo != null ? (' (v' + msg.versionFrom + '→v' + msg.versionTo + ')') : '') + '：' + compactText(text, 180));
-      activeStreamId = null;
-      activeStreamText = '';
-      agentPickedUp = false;
-      busy = false;
-      busyStatus = '';
-      broadcast('message', { message: msg });
-      broadcastAgentState();
-      sendJson(res, 200, { ok: true, message: msg, reload: { ok: reloadRes.ok, changed: !!reloadRes.changed, version: reloadRes.version, errors: reloadRes.errors || [] } });
-      return;
-    }
+        if (ep === '/agent/reply' && req.method === 'POST') {
+          let body = {};
+          try { body = JSON.parse((await readBody(req)).toString('utf8') || '{}'); } catch {}
+          lastAgentSeenAt = Date.now();
+          agentPickedUp = false;
+          busy = false;
+          busyStatus = '';
+          const explicitAbsorbed = Array.isArray(body.absorbed) ? body.absorbed.map(String) : null;
+          let absorbed = explicitAbsorbed ? absorbEdits(explicitAbsorbed) : [];
+          let reload = { ok: true, changed: false, version: lastVersion, errors: [] };
+          if (body.reload !== false) {
+            reload = reloadFromDisk('reply', (version) => {
+              if (!explicitAbsorbed && body.keepEdits !== true) absorbed = absorbActiveEdits(version);
+            });
+          }
+          activeEditIds.clear();
+          activeHadPlanEdits = false;
+          const text = String(body.text || '').trim() || '已更新方案预览。';
+          const msg = {
+            id: activeStreamId || ('msg-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex')),
+            role: 'assistant',
+            text,
+            ts: new Date().toISOString(),
+            versionFrom: activeBaseVersion,
+            versionTo: reload.version
+          };
+          activeStreamId = null;
+          messages.push(msg);
+          appendLog(`## [AGENT ${msg.ts}] (v${activeBaseVersion} → v${reload.version})\n${text}\n`);
+          broadcast('chat_message', msg);
+          broadcastAgentStatus();
+          return sendJson(res, 200, { ok: true, message: msg, reload, absorbed });
+        }
 
-    // Bridge: gracefully stop server
-    if (req.method === 'POST' && pathname === '/api/bridge/stop') {
-      sendJson(res, 200, { ok: true });
-      setTimeout(() => { close(); }, 50);
-      return;
-    }
+        if (ep === '/reload' && req.method === 'POST') {
+          return sendJson(res, 200, reloadFromDisk('api'));
+        }
 
-    sendJson(res, 404, { error: 'Not found' });
+        if (ep === '/shutdown' && req.method === 'POST') {
+          sendJson(res, 200, { ok: true });
+          setTimeout(() => close(), 60);
+          return;
+        }
+
+        return sendJson(res, 404, { ok: false, error: 'unknown api endpoint' });
+      }
+
+      // 3. Only redirect top-level browser visits to `/` (never redirect iframe visits!)
+      const isIframeFetch = urlObj.searchParams.has('__smyw_side') || req.headers['sec-fetch-dest'] === 'iframe';
+      if (p === '/' && !isIframeFetch) {
+        res.writeHead(302, { Location: '/__smyw/' });
+        res.end();
+        return;
+      }
+
+      const tgt = getTarget();
+      if (tgt.kind === 'http') {
+        return proxyToUpstream(req, res, urlObj, tgt.url);
+      }
+      if (tgt.kind === 'dir') {
+        const cleanPath = safeDecode(p === '/' ? '/index.html' : p);
+        if (cleanPath === null) { res.writeHead(400); res.end('bad request'); return; }
+        const baseDir = resolve(tgt.dir);
+        let candidate = resolve(baseDir, '.' + cleanPath);
+        if (candidate !== baseDir && !candidate.startsWith(baseDir + sep)) {
+          res.writeHead(403); res.end('forbidden'); return;
+        }
+        if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
+          const idx = join(candidate, 'index.html');
+          if (existsSync(idx)) candidate = idx;
+          else if (existsSync(join(baseDir, 'index.html'))) candidate = join(baseDir, 'index.html');
+        }
+        const wantInject = isIframeFetch ? buildInjectTag(urlObj) : null;
+        return serveLocalFile(res, candidate, wantInject);
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('未配置 target（请在 plan.json 中设置 target 或通过 --target 指定目标 URL / 本地目录）');
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Internal error: ' + (err && err.message ? err.message : String(err)));
+      }
+    }
   });
 
-  // Disable Node's default 5-minute requestTimeout so long-poll wait & SSE stay open indefinitely
   server.requestTimeout = 0;
   server.headersTimeout = 0;
   server.keepAliveTimeout = 0;
 
-  // Periodic agent presence freshness check for queue driver
-  let lastKnownConnected = isAgentConnected();
-  const presenceTimer = setInterval(() => {
-    const cur = isAgentConnected();
-    if (cur !== lastKnownConnected) {
-      lastKnownConnected = cur;
-      broadcastAgentState();
-    }
-  }, 5000);
-
-  await new Promise((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(port, host, () => {
-      server.removeListener('error', rejectListen);
-      resolveListen();
-    });
+  await new Promise((res, rej) => {
+    server.once('error', rej);
+    server.listen(port, host, () => res());
   });
 
-  const addr = server.address();
-  boundPort = typeof addr === 'object' && addr ? addr.port : port;
-  const url = 'http://' + host + ':' + boundPort + '/';
-  const info = {
-    pid: process.pid,
-    url,
-    port: boundPort,
-    host,
-    token,
-    driver,
-    specPath,
-    inboxDir,
-    logFile,
-    startedAt: nowIso()
-  };
+  boundPort = server.address().port;
+  const baseUrl = `http://${host}:${boundPort}`;
+  const reviewUrl = `${baseUrl}/__smyw/`;
+  const info = { url: baseUrl, reviewUrl, port: boundPort, host, token, planPath, pid: process.pid, startedAt: new Date().toISOString() };
   writeFileSync(liveFile, JSON.stringify(info, null, 2) + '\n');
 
-  let closing = false;
+  let closed = false;
   function close() {
-    if (closing) return Promise.resolve();
-    closing = true;
+    if (closed) return Promise.resolve();
     closed = true;
-    clearInterval(presenceTimer);
-    clearTimeout(watchTimer);
-    if (fsWatcher) { try { fsWatcher.close(); } catch {} }
-    if (activeClaudeProc) { try { activeClaudeProc.kill('SIGTERM'); } catch {} }
+    if (activeClaudeProc) { try { activeClaudeProc.kill(); } catch {} activeClaudeProc = null; }
+    clearTimeout(watchDebounce);
+    for (const w of watchedMap.values()) { try { w.close(); } catch {} }
+    watchedMap.clear();
+    for (const r of sseClients) { try { r.end(); } catch {} }
+    sseClients.clear();
     while (waiters.length) {
       const w = waiters.shift();
-      if (w.timer) clearTimeout(w.timer);
-      if (!w.res.writableEnded) sendJson(w.res, 200, { event: 'shutdown' });
+      if (!w.done) { w.done = true; if (w.timer) clearTimeout(w.timer); try { sendJson(w.res, 200, { ok: false, closed: true }); } catch {} }
     }
-    for (const res of sseClients) {
-      try {
-        res.write('event: shutdown\ndata: {}\n\n');
-        res.end();
-      } catch {}
-    }
-    sseClients.clear();
     try { if (existsSync(liveFile)) unlinkSync(liveFile); } catch {}
-    return new Promise((r) => server.close(() => r()));
+    return new Promise((res) => server.close(() => res()));
   }
 
-  return { server, url, port: boundPort, host, token, driver, liveFile, inboxDir, logFile, info, close, reloadFromDisk };
+  return { server, url: reviewUrl, baseUrl, port: boundPort, host, token, liveFile, inboxDir, logFile, info, close, reloadFromDisk };
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const args = process.argv.slice(2);
-  let specPath = null, port = 0, host = '127.0.0.1', driver = 'queue', resume = null, fork = true, claudeBin = 'claude', cwd = null, noTheme = false, doOpen = false;
+  let planPath = null, target = null, port = 0, host = '127.0.0.1', doOpen = false, checkOnly = false;
+  let driver = 'queue', resume = null, noFork = false, claudeBin = 'claude', cwd = null;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--port' || a === '-p') port = Number(args[++i]);
+    if (a === '--target' || a === '-t') target = args[++i];
+    else if (a === '--port' || a === '-p') port = Number(args[++i] || 0);
     else if (a === '--host') host = args[++i];
     else if (a === '--driver') driver = args[++i];
     else if (a === '--resume') resume = args[++i];
-    else if (a === '--no-fork') fork = false;
+    else if (a === '--no-fork') noFork = true;
     else if (a === '--claude-bin') claudeBin = args[++i];
     else if (a === '--cwd') cwd = args[++i];
-    else if (a === '--no-theme') noTheme = true;
     else if (a === '--open') doOpen = true;
-    else if (a === '-h' || a === '--help') usage(0);
-    else if (!specPath) specPath = a;
-    else usage(2);
+    else if (a === '--check') checkOnly = true;
+    else if (a === '-h' || a === '--help') {
+      console.log('用法: node serve.mjs <plan.json|dir> [--target <url|dir>] [--port 0] [--host 127.0.0.1] [--driver queue|claude] [--resume <sid>] [--no-fork] [--open] [--check]');
+      process.exit(0);
+    } else if (!planPath) planPath = a;
   }
-  if (!specPath) usage(2);
-  if (!['queue', 'claude'].includes(driver)) {
-    console.error('✖ 不支持的 driver "' + driver + '"（可选：queue | claude）');
+  if (!planPath) {
+    console.error('✖ 请指定 plan.json 或方案目录路径');
     process.exit(2);
   }
-  let srv;
+  if (checkOnly) {
+    try {
+      const res = loadPlan(planPath, { checkStyles: true });
+      res.warnings.forEach((w) => console.log('⚠ ' + w));
+      res.errors.forEach((e) => console.error('✖ ' + e));
+      console.log(res.summary);
+      if (res.errors.length) process.exit(1);
+      console.log('✔ 校验通过');
+      process.exit(0);
+    } catch (e) {
+      console.error('✖ ' + e.message);
+      process.exit(1);
+    }
+  }
   try {
-    srv = await startLiveServer({ specPath, port, host, driver, resume, fork, claudeBin, cwd, noTheme });
+    const srv = await startLiveServer({ planPath, target, port, host, driver, resume, noFork, claudeBin, cwd });
+    console.log('✔ smyw 实时评审服务已启动');
+    console.log('  评审地址: ' + srv.url);
+    console.log('  会话文件: ' + srv.liveFile);
+    if (doOpen) openBrowser(srv.url);
+    const onSig = () => srv.close().then(() => process.exit(0));
+    process.on('SIGINT', onSig);
+    process.on('SIGTERM', onSig);
   } catch (e) {
-    console.error('✖ 启动实时预览服务失败：' + e.message);
+    console.error('✖ ' + e.message);
     process.exit(1);
   }
-  console.log('✔ smyw 实时预览服务已启动');
-  console.log('  预览地址: ' + srv.url);
-  console.log('  驱动模式: ' + srv.driver + (driver === 'claude' && resume ? (' (resume ' + resume + (fork ? ', fork-session' : '') + ')') : ''));
-  console.log('  会话文件: ' + srv.liveFile);
-  if (driver === 'queue') {
-    console.log('  接单命令: node ' + join(here, 'bridge.mjs') + ' wait ' + resolve(specPath) + ' --brief');
-  }
-  if (doOpen) openBrowser(srv.url);
-
-  const onSig = async () => { await srv.close(); process.exit(0); };
-  process.on('SIGINT', onSig);
-  process.on('SIGTERM', onSig);
 }
