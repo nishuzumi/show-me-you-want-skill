@@ -1,6 +1,6 @@
 # smyw · Show Me What You Want
 
-> **v0.3.0 · 真页直映 + 增量 Patch 实时评审工作台**
+> **v0.3.1 · 真页直映 + 增量 Patch 实时评审工作台**
 
 让 AI 在真正修改项目源码之前，先通过**本地同源反向代理**直接映射你运行中的真实页面，并在真页上叠加一份**最小增量 Patch**——让你在 100% 原项目真实样式上左右对比、滑块擦除、直接拖拽编辑、重绑弹窗触发连线、1:1 交互预览，并在网页右侧与 Agent 实时对话热更新方案；确认满意后再动手写业务代码。
 
@@ -149,7 +149,7 @@ node skills/smyw/scripts/bridge.mjs wait .smyw/<feature>/plan.json --brief --tim
 
 ```text
 skills/smyw/
-  SKILL.md                     # Skill 指令与实时协作工作流 (v0.3.0)
+  SKILL.md                     # Skill 指令与实时协作工作流 (v0.3.1)
   references/
     plan-format.md             # plan.json、smyw-edit@1 与 window.__smyw SDK 规范
   assets/
