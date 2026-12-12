@@ -2264,7 +2264,7 @@
     })();
   }
 
-  const PANEL_ATTRS = ['data-smyw-panel-keep', 'data-smyw-present-hide', 'data-smyw-present-clear'];
+  const PANEL_ATTRS = ['data-smyw-panel-keep', 'data-smyw-panel-hide', 'data-smyw-present-hide', 'data-smyw-present-clear'];
   function writePanelCss() {
     let ps = document.getElementById('__smyw_panel_css');
     if (!ps) {
@@ -2288,7 +2288,7 @@
     }
     ps.textContent = `
       html, body { background: #fff !important; min-height: 0 !important; height: auto !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
-      body > *:not([data-smyw-panel-keep]) { display: none !important; }
+      body > *:not([data-smyw-panel-keep]), [data-smyw-panel-hide="1"] { display: none !important; }
       [data-smyw-panel-keep="ancestor"] {
         position: static !important; inset: auto !important; display: block !important;
         width: 100% !important; height: auto !important; min-height: 0 !important; max-height: none !important;
@@ -2309,7 +2309,7 @@
     panelMounted = true;
     // Present mode: sub-layers already opened inside the panel survive a re-adopt
     const prevLayers = (IS_PRESENT && document.body) ? [...document.body.children].filter((c) => c.getAttribute('data-smyw-panel-keep') === 'ancestor') : [];
-    document.querySelectorAll('[data-smyw-panel-keep], [data-smyw-present-hide], [data-smyw-present-clear]').forEach((x) => {
+    document.querySelectorAll('[data-smyw-panel-keep], [data-smyw-panel-hide], [data-smyw-present-hide], [data-smyw-present-clear]').forEach((x) => {
       PANEL_ATTRS.forEach((a) => x.removeAttribute(a));
     });
     const chain = [];
@@ -2319,7 +2319,18 @@
       chain.push(cur);
       cur = cur.parentElement;
     }
-    if (IS_PRESENT) {
+    if (!IS_PRESENT) {
+      // Canvas mode: a target nested inside an app root keeps only its ancestor chain; every sibling
+      // along the chain (toolbars, charts, other columns) is page context, not part of the panel.
+      const inChain = new Set(chain);
+      for (const anc of chain) {
+        if (anc === target) continue;
+        for (const ch of anc.children) {
+          if (inChain.has(ch) || ch === host || /^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(ch.tagName)) continue;
+          ch.setAttribute('data-smyw-panel-hide', '1');
+        }
+      }
+    } else {
       const inChain = new Set(chain);
       for (const anc of chain) {
         if (anc === target) continue;

@@ -1644,7 +1644,8 @@
       if (framePanel) {
         const key = `${framePage}:${framePanel}`;
         const prev = state.panelHeights[key] || 0;
-        const next = Math.max(140, Math.min(1200, Math.ceil(Number(d.height))));
+        // Same ceiling as artboards: guards against 100vh content growing with its own frame.
+        const next = Math.max(140, Math.min(2400, Math.ceil(Number(d.height))));
         if (Math.abs(next - prev) > 10) {
           state.panelHeights[key] = next;
           document.querySelectorAll(`[data-panel-body="${CSS.escape(framePanel)}"]`).forEach((b) => { b.style.height = next + 'px'; });
@@ -3148,7 +3149,7 @@
       const pg = (PLAN.pages || []).find((x) => x.id === tgt.page);
       const pn = pg ? effectivePanels(pg).find((x) => x.id === tgt.panel) : null;
       const kindLbl = (pn && PANEL_KIND_LBL[pn.kind]) || '面板';
-      const w = pn ? Math.max(300, Math.min(780, Number(pn.width) || 440)) : 440;
+      const w = pn ? Math.max(300, Number(pn.width) || 440) : 440;
       const ht = (pn && state.panelHeights[`${tgt.page}:${pn.id}`]) || (pn && Number(pn.height)) || 240;
       secs.push(h('div', { class: 'p-sec' },
         h('div', { class: 'p-sec-h' }, h('span', null, `${kindLbl}画板`), h('span', { style: 'font-weight:400;color:var(--text-3)' }, `${w} × ${ht}`)),
@@ -3893,7 +3894,7 @@
     const collapsed = !!state.collapsedBranches[pn.id];
     const chg = pn.change || 'added';
     const kindLbl = PANEL_KIND_LBL[pn.kind] || '面板';
-    const w = Math.max(300, Math.min(780, Number(pn.width) || 440));
+    const w = Math.max(300, Number(pn.width) || 440);
     const ht = state.panelHeights[`${page.id}:${pn.id}`] || Number(pn.height) || 240;
     const hasBefore = !!(pn.beforeAction || pn.beforePath || (pn.path && chg === 'modified'));
 

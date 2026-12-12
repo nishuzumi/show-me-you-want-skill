@@ -106,6 +106,12 @@ async function test(name, fn) {
 const work = mkdtempSync(join(tmpdir(), 'smyw-browser-test-'));
 cpSync(exampleDir, work, { recursive: true });
 const planPath = join(work, 'plan.json');
+// Extra panel: a target nested deep inside the app layout, wider than the old 780px clamp.
+{
+  const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+  plan.pages[0].panels.push({ id: 'panel-nested', name: '嵌套卡片', kind: 'subpage', change: 'modified', width: 1000, extract: '#timeline-card' });
+  writeFileSync(planPath, JSON.stringify(plan, null, 2));
+}
 const srv = await startLiveServer({ planPath, port: 0 });
 const cdpPort = await getFreePort();
 const chrome = spawn(chromeBin, [
@@ -172,11 +178,28 @@ try {
       return { editing: st.editing, count: frames.length, mounted };
     })()`);
     assert.equal(res.editing, true);
-    assert.equal(res.count, 4);
+    assert.equal(res.count, 5);
     for (const m of res.mounted) {
       assert.equal(m.hasRoot, true, `panel ${m.panel} did not mount`);
       assert.ok(m.len > 10, `panel ${m.panel} rendered empty`);
     }
+  });
+
+  await test('Nested extract hides page siblings and honors panel width beyond 780px', async () => {
+    const res = await evalJs(`(async () => {
+      const f = document.querySelector('#smyw-canvas-layer iframe[data-smyw-frame="after"][data-smyw-panel="panel-nested"]');
+      for (let i = 0; i < 40 && !f?.contentDocument?.querySelector('[data-smyw-panel-keep="target"]'); i++) await new Promise((r) => setTimeout(r, 100));
+      const doc = f.contentDocument;
+      const shown = (sel) => { const el = doc.querySelector(sel); return !!el && el.getClientRects().length > 0; };
+      return {
+        width: f.contentWindow.innerWidth,
+        target: shown('#timeline-card'),
+        leaked: ['.ant-layout-sider', '#app-header', '#filter-card', '#table-card', '#meta-card', '#decision-card'].filter(shown)
+      };
+    })()`);
+    assert.equal(res.target, true);
+    assert.deepEqual(res.leaked, []);
+    assert.equal(res.width, 1000);
   });
 
   await test('Converted modal stays populated after subsequent main-page edits', async () => {
@@ -282,7 +305,7 @@ try {
     assert.equal(res.oldOpened, false);
     assert.equal(res.newOpened, true);
     assert.equal(res.hasEditedText, true);
-    assert.equal(res.staticWires, 4);
+    assert.equal(res.staticWires, 5);
     assert.equal(res.liveSurvived, true);
   });
 
@@ -383,4 +406,4 @@ try {
   rmSync(work, { recursive: true, force: true });
 }
 
-console.log(`\nPassed ${passed}/5 browser E2E regression tests.`);
+console.log(`\nPassed ${passed}/6 browser E2E regression tests.`);
