@@ -1,4 +1,4 @@
-// smyw Injected Page SDK (runs inside proxied Before / After iframes).
+// smyw Injected Page SDK (runs inside the static Before / After iframes).
 // Figma UI3-inspired crisp 1px zoom-compensated Shadow DOM overlays + lossless replayable DOM editing.
 (() => {
   if (window.__smyw) return;
@@ -2204,6 +2204,9 @@
       }
     };
     walk(document.body, 0);
+    // A viewport-fit app (100vh layout) ends exactly at the frame's bottom. Padding that would grow
+    // the frame, which grows the app with it, every report until the shell's ceiling.
+    if (Math.abs(maxB - vh) <= 2) return vh;
     return Math.ceil(maxB + 28);
   }
   function scheduleSizeReport() {
@@ -2685,6 +2688,12 @@
   };
 
   function loadAssets() {
+    // Static snapshots (snapshot.mjs) record element scroll offsets; restore them before patches run.
+    for (const el of document.querySelectorAll('[data-smyw-scroll]')) {
+      const [x, y] = el.getAttribute('data-smyw-scroll').split(',').map(Number);
+      el.scrollLeft = x || 0;
+      el.scrollTop = y || 0;
+    }
     const domObs = new MutationObserver((records) => {
       if (records.every((r) => r.target === host || host.contains(r.target))) return;
       if (records.some((r) => r.type === 'childList')) scheduleSizeReport();

@@ -2,11 +2,10 @@
 // Integration tests for smyw:
 // 1. Plan validation (--check)
 // 2. Local static directory target & HTML script injection (Before vs After)
-// 3. HTTP reverse-proxy target (strips X-Frame-Options/CSP, injects inject.js, forwards APIs)
+// 3. Static-only target (URL targets rejected, missing paths 404, page CSP blocks outbound connections)
 // 4. Live Agent Bridge CLI (wait, status, draft absorption, atomic reload, approve, stop)
 // 5. Framework-agnostic static CSS dead-class audit & zero framework hardcoding check
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -96,58 +95,30 @@ try {
     }
   });
 
-  await test('HTTP reverse-proxy strips X-Frame-Options/CSP, injects SDK, and proxies API POSTs', async () => {
-    let lastUpstreamUrl = '';
-    const upstream = createServer((req, res) => {
-      lastUpstreamUrl = req.url || '';
-      if (req.url === '/api/ping' && req.method === 'POST') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ pong: true }));
-        return;
-      }
-      if (req.url === '/redirect-me') {
-        res.writeHead(302, {
-          Location: `http://127.0.0.1:${upstream.address().port}/login`,
-          'Set-Cookie': 'sid=abc; Path=/; Domain=example.com; Secure; HttpOnly'
-        });
-        res.end();
-        return;
-      }
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': "frame-ancestors 'none'"
-      });
-      res.end('<!doctype html><html><body><div id="root">Upstream App</div></body></html>');
-    });
-    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-    const upPort = upstream.address().port;
+  await test('Static target only: URL targets rejected, missing paths 404, page CSP blocks outbound connections', async () => {
+    const urlPlan = join(work, 'url-plan.json');
+    writeFileSync(urlPlan, JSON.stringify({ ...JSON.parse(readFileSync(planPath, 'utf8')), target: 'http://localhost:3000' }));
+    await assert.rejects(
+      execFileAsync('node', [serveCli, urlPlan, '--check']),
+      /target 不能是 URL（http:\/\/localhost:3000）[\s\S]*snapshot\.mjs http:\/\/localhost:3000\/index\.html/
+    );
+    await assert.rejects(execFileAsync('node', [serveCli, planPath, '--check', '--target', 'https://example.com']), /target 不能是 URL/);
+    await assert.rejects(execFileAsync('node', [serveCli, planPath, '--target', 'http://127.0.0.1:9', '--port', '0']), /target 不能是 URL/);
+    await assert.rejects(startLiveServer({ planPath: urlPlan, port: 0 }), /target 不能是 URL/);
 
-    const srv = await startLiveServer({ planPath, target: `http://127.0.0.1:${upPort}`, port: 0 });
+    const srv = await startLiveServer({ planPath, port: 0 });
     try {
-      const pageRes = await fetch(srv.baseUrl + '/risk/orders?foo=1&__smyw_side=after&__smyw_page=risk-orders&__smyw_present=1');
+      const pageRes = await fetch(srv.baseUrl + '/index.html?__smyw_side=after&__smyw_page=risk-orders');
       assert.equal(pageRes.status, 200);
-      assert.equal(pageRes.headers.get('x-frame-options'), null);
-      assert.equal(pageRes.headers.get('content-security-policy'), null);
-      assert.equal(lastUpstreamUrl, '/risk/orders?foo=1');
-      const html = await pageRes.text();
-      assert.match(html, /Upstream App/);
-      assert.match(html, /\/__smyw\/inject\.js\?.*present=1/);
-
-      const apiRes = await fetch(srv.baseUrl + '/api/ping', { method: 'POST' });
-      const apiJson = await apiRes.json();
-      assert.equal(apiJson.pong, true);
-
-      // Upstream 302 Location should be rewritten to proxy origin and Set-Cookie stripped of Domain/Secure
-      const redirRes = await fetch(srv.baseUrl + '/redirect-me', { redirect: 'manual' });
-      assert.equal(redirRes.status, 302);
-      assert.equal(redirRes.headers.get('location'), `${srv.baseUrl}/login`);
-      const cookie = redirRes.headers.get('set-cookie') || '';
-      assert.doesNotMatch(cookie, /Domain=/i);
-      assert.doesNotMatch(cookie, /;\s*Secure\b/i);
+      const csp = pageRes.headers.get('content-security-policy') || '';
+      assert.match(csp, /connect-src 'self'/);
+      assert.match(csp, /form-action 'self'/);
+      for (const p of ['/api/orders', '/risk/orders?__smyw_side=before&__smyw_page=risk-orders', '/missing.css']) {
+        assert.equal((await fetch(srv.baseUrl + p)).status, 404, p);
+      }
+      assert.equal((await fetch(srv.baseUrl + '/api/ping', { method: 'POST' })).status, 404);
     } finally {
       await srv.close();
-      await new Promise((r) => upstream.close(r));
     }
   });
 
