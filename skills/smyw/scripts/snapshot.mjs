@@ -10,7 +10,7 @@
 // localStorage or request headers. Non-GET/HEAD/OPTIONS requests are blocked while the page is open.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -598,8 +598,17 @@ function parseViewport(v) {
   return { width: Number(m[1]), height: Number(m[2]) };
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
-if (isMain) {
+// Compare real paths so the CLI also runs when invoked through a symlinked skill dir (same as serve.mjs).
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   const usage = '用法: node snapshot.mjs <url> <outDir> [--viewport 1440x900] [--wait <selector>] [--steps <json|steps.json>] [--file <path.html>] [--delay 500] [--timeout 30000] [--chrome <path>]';
   const args = process.argv.slice(2);
   const opts = {};
