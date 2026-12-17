@@ -9,7 +9,7 @@
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -896,8 +896,18 @@ export async function startLiveServer(opts = {}) {
   return { server, url: reviewUrl, baseUrl, port: boundPort, host, token, liveFile, inboxDir, logFile, info, close, reloadFromDisk };
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
-if (isMain) {
+// Compare real paths: argv[1] keeps symlinks (e.g. ~/.agents/skills/smyw -> real skill dir)
+// while import.meta.url is already resolved, so a plain resolve() comparison skips the CLI.
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false; // argv[1] is not a file (e.g. `node -e` with extra args)
+  }
+}
+
+if (isEntryPoint()) {
   const args = process.argv.slice(2);
   let planPath = null, target = null, port = 0, host = '127.0.0.1', doOpen = false, checkOnly = false;
   let driver = 'queue', resume = null, noFork = false, claudeBin = 'claude', cwd = null;
