@@ -2204,6 +2204,9 @@
       }
     };
     walk(document.body, 0);
+    // A viewport-fit app (100vh layout) ends exactly at the frame's bottom. Padding that would grow
+    // the frame, which grows the app with it, every report until the shell's ceiling.
+    if (Math.abs(maxB - vh) <= 2) return vh;
     return Math.ceil(maxB + 28);
   }
   function scheduleSizeReport() {
