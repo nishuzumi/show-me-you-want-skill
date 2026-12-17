@@ -1,7 +1,11 @@
 // Shared helpers for smyw: plan validation, hashing, path resolution, and generic CSS class auditing.
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const snapshotCli = fileURLToPath(new URL('./snapshot.mjs', import.meta.url));
+const URL_TARGET_RE = /^[a-z][a-z\d+.-]*:\/\//i;
 
 const STAGES = new Set(['prototype', 'implementing', 'done']);
 const CHANGES = new Set(['added', 'modified', 'removed', 'unchanged']);
@@ -116,11 +120,11 @@ function walkCssFiles(dir, out, depth = 0) {
   }
 }
 
-export function auditStaticClasses(plan, planDir) {
+export function auditStaticClasses(plan, planDir, target = plan && plan.target) {
   const warnings = [];
   if (!planDir || !plan) return warnings;
-  const targetDir = typeof plan.target === 'string' && !/^https?:\/\//i.test(plan.target)
-    ? resolve(planDir, plan.target)
+  const targetDir = typeof target === 'string' && target && !URL_TARGET_RE.test(target)
+    ? resolve(planDir, target)
     : null;
   const configDirs = [targetDir, planDir, dirname(planDir)].filter(Boolean);
   if (configDirs.some((dir) => ['js', 'cjs', 'mjs', 'ts'].some((ext) => existsSync(join(dir, 'tailwind.config.' + ext))))) {
@@ -142,7 +146,8 @@ export function auditStaticClasses(plan, planDir) {
   if (hasLocalTarget) {
     for (const p of Array.isArray(plan.pages) ? plan.pages : []) {
       if (!p || !p.path) continue;
-      const hp = join(targetDir, p.path.replace(/^\/+/, '') || 'index.html');
+      let hp = join(targetDir, p.path.split('?')[0].replace(/^\/+/, '') || 'index.html');
+      if (existsSync(hp) && statSync(hp).isDirectory()) hp = join(hp, 'index.html');
       if (existsSync(hp) && statSync(hp).isFile()) {
         const html = readFileSync(hp, 'utf8');
         const stRe = /<style[^>]*>([\s\S]*?)<\/style>/gi;
@@ -235,6 +240,22 @@ export function validatePlan(plan, planDir, opts = {}) {
   const pages = Array.isArray(plan.pages) ? plan.pages : [];
   if (!pages.length) errors.push('pages 不能为空，至少需要 1 个页面');
 
+  const target = opts.target || plan.target;
+  if (target !== undefined && typeof target !== 'string') {
+    errors.push('target 必须是静态目录路径（相对于 plan.json）');
+  } else if (target && URL_TARGET_RE.test(target)) {
+    const firstPath = (pages.find((p) => p && p.path) || {}).path || '/';
+    let pageUrl = target;
+    try { pageUrl = new URL(firstPath, target).href; } catch {}
+    const outDir = planDir ? relative(process.cwd(), join(planDir, 'app')) || 'app' : '<plan 目录>/app';
+    errors.push(
+      `target 不能是 URL（${target}）：smyw 评审阶段只用静态快照，不接入运行中的服务。` +
+      `先冻结页面：node ${snapshotCli} ${pageUrl} ${outDir}，再把 target 改为 "./app"`
+    );
+  } else if (target && planDir && !existsSync(resolve(planDir, target))) {
+    errors.push(`target 目录不存在：${target}（相对于 plan.json；可用 snapshot.mjs 生成）`);
+  }
+
   const pageIds = new Set();
   const changeIds = new Set();
   let totalChanges = 0;
@@ -294,7 +315,7 @@ export function validatePlan(plan, planDir, opts = {}) {
   }
 
   if (opts.checkStyles) {
-    warnings.push(...auditStaticClasses(plan, planDir));
+    warnings.push(...auditStaticClasses(plan, planDir, target));
   }
 
   const summary = `· 页面 ${pages.length} · 界面改动 ${totalChanges} 处 · 流程 ${flows.length}（${totalSteps} 步） · 后端与数据 ${backend.length} 模块（${totalBeItems} 项）`;

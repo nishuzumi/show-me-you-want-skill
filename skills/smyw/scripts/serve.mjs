@@ -1,13 +1,12 @@
 #!/usr/bin/env node
-// smyw Live Reverse-Proxy & Patch Review Server
-// Reserves /__smyw/* for the review shell, patch assets, and Live Bridge API,
-// and transparently reverse-proxies the target project (HTTP/HTTPS dev server or local static dir)
-// on all other paths without modifying project source code.
+// smyw Static Snapshot & Patch Review Server
+// Reserves /__smyw/* for the review shell, patch assets, and Live Bridge API, and serves the target
+// static directory (usually a snapshot from snapshot.mjs) on all other paths. Never contacts a running
+// project: unknown paths are 404, and page documents get a CSP that blocks outbound connections.
 //
 // Usage:
-//   node serve.mjs <plan.json|dir> [--target http://localhost:3000|./app] [--port 0] [--host 127.0.0.1] [--open] [--check]
-import { createServer, request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+//   node serve.mjs <plan.json|dir> [--target ./app] [--port 0] [--host 127.0.0.1] [--open] [--check]
+import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
@@ -29,10 +28,27 @@ const MIME = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
-  '.ico': 'image/x-icon'
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg'
 };
+
+// Review pages may only talk to this server: no fetch/XHR/WebSocket/form posts to the real project or anywhere else.
+const PAGE_CSP = [
+  "default-src 'self' data: blob:",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+  "style-src 'self' 'unsafe-inline' data: blob:",
+  "connect-src 'self'",
+  "form-action 'self'",
+  "base-uri 'self'"
+].join('; ');
 
 function escJson(o) {
   return JSON.stringify(o).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
@@ -86,7 +102,8 @@ function openBrowser(url) {
 }
 
 export async function startLiveServer(opts = {}) {
-  const loaded = loadPlan(opts.planPath);
+  const planOpts = { target: opts.target };
+  const loaded = loadPlan(opts.planPath, planOpts);
   if (loaded.errors.length) {
     const err = new Error('plan.json 校验失败：\n' + loaded.errors.map((e) => '  ✖ ' + e).join('\n'));
     err.code = 'INVALID_PLAN';
@@ -171,7 +188,7 @@ export async function startLiveServer(opts = {}) {
     activeBaseVersion = lastVersion;
     // A disk write can precede both pickup and the debounced watcher.
     try {
-      const next = loadPlan(planPath);
+      const next = loadPlan(planPath, planOpts);
       if (!next.errors.length) activeBaseVersion = Number(next.plan.version) || lastVersion;
     } catch {}
     activeEditIds = new Set(item.editIds || []);
@@ -179,11 +196,10 @@ export async function startLiveServer(opts = {}) {
     busy = true;
   }
 
-  function getTarget() {
+  // URL targets are rejected by validatePlan, so a set target is always a local static directory.
+  function getTargetDir() {
     const raw = opts.target || currentPlan.target || '';
-    if (!raw) return { kind: 'none' };
-    if (/^https?:\/\//i.test(raw)) return { kind: 'http', url: new URL(raw) };
-    return { kind: 'dir', dir: resolve(planDir, raw) };
+    return raw ? resolve(planDir, raw) : null;
   }
 
   function isAgentConnected() {
@@ -418,7 +434,7 @@ export async function startLiveServer(opts = {}) {
 
   function reloadFromDisk(reason = 'watch', beforeUpdate) {
     let next;
-    try { next = loadPlan(planPath); } catch (e) {
+    try { next = loadPlan(planPath, planOpts); } catch (e) {
       broadcast('plan_error', { errors: [e.message] });
       return { ok: false, changed: false, version: lastVersion, errors: [e.message] };
     }
@@ -459,7 +475,7 @@ export async function startLiveServer(opts = {}) {
     return `<script src="/__smyw/inject.js?side=${encodeURIComponent(side)}&page=${encodeURIComponent(pageId)}&diff=${encodeURIComponent(diff)}&patch=${hasPatch}&css=${hasCss}${panelQs}${present}&v=${rev}"></script>`;
   }
 
-  function serveLocalFile(res, filePath, injectTag) {
+  function serveLocalFile(res, filePath, injectTag, pageDoc = false) {
     if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
       res.writeHead(404); res.end('Not found'); return;
     }
@@ -467,83 +483,10 @@ export async function startLiveServer(opts = {}) {
     const mime = MIME[ext] || 'application/octet-stream';
     const raw = readFileSync(filePath);
     const buf = ext === '.html' && injectTag ? injectIntoHtmlBuffer(raw, injectTag) : raw;
-    res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store', 'Content-Length': buf.length });
+    const headers = { 'Content-Type': mime, 'Cache-Control': 'no-store', 'Content-Length': buf.length };
+    if (pageDoc) headers['Content-Security-Policy'] = PAGE_CSP;
+    res.writeHead(200, headers);
     res.end(buf);
-  }
-
-  let boundPort = 0;
-
-  function proxyToUpstream(req, res, urlObj, targetUrl) {
-    const cleanUrl = new URL(urlObj.pathname + urlObj.search, targetUrl);
-    ['__smyw_side', '__smyw_page', '__smyw_panel', '__smyw_diff', '__smyw_present', '__smyw_v'].forEach((k) => cleanUrl.searchParams.delete(k));
-    const isHttps = targetUrl.protocol === 'https:';
-    const reqFn = isHttps ? httpsRequest : httpRequest;
-
-    const headers = Object.assign({}, req.headers, {
-      host: targetUrl.host,
-      origin: targetUrl.origin
-    });
-    delete headers['accept-encoding'];
-    delete headers['if-none-match'];
-    delete headers['if-modified-since'];
-
-    const proxyOrigin = `http://${host}:${boundPort}`;
-
-    const upReq = reqFn({
-      protocol: targetUrl.protocol,
-      hostname: targetUrl.hostname,
-      port: targetUrl.port || (isHttps ? 443 : 80),
-      method: req.method,
-      path: cleanUrl.pathname + cleanUrl.search,
-      headers
-    }, (upRes) => {
-      const outHeaders = Object.assign({}, upRes.headers);
-      // Strip iframe-blocking headers
-      delete outHeaders['x-frame-options'];
-      delete outHeaders['content-security-policy'];
-      delete outHeaders['content-security-policy-report-only'];
-
-      // Rewrite Location redirects & Set-Cookie Domain so auth flows stay inside the proxy
-      if (outHeaders.location && String(outHeaders.location).startsWith(targetUrl.origin)) {
-        outHeaders.location = proxyOrigin + String(outHeaders.location).slice(targetUrl.origin.length);
-      }
-      if (outHeaders['set-cookie']) {
-        const list = Array.isArray(outHeaders['set-cookie']) ? outHeaders['set-cookie'] : [outHeaders['set-cookie']];
-        outHeaders['set-cookie'] = list.map((c) => String(c).replace(/;\s*domain=[^;]+/gi, '').replace(/;\s*secure\b/gi, ''));
-      }
-
-      const ct = String(upRes.headers['content-type'] || '').toLowerCase();
-      const status = upRes.statusCode || 200;
-      const isHtml = ct.includes('text/html');
-      const isEncoded = !!upRes.headers['content-encoding'];
-      const isIframeFetch = urlObj.searchParams.has('__smyw_side') || req.headers['sec-fetch-dest'] === 'iframe';
-      const shouldInject = isHtml && isIframeFetch && !isEncoded && req.method !== 'HEAD' && status !== 204 && status !== 304;
-
-      if (shouldInject) {
-        const chunks = [];
-        upRes.on('data', (c) => chunks.push(c));
-        upRes.on('end', () => {
-          if (res.headersSent) return;
-          const buf = injectIntoHtmlBuffer(Buffer.concat(chunks), buildInjectTag(urlObj));
-          delete outHeaders['transfer-encoding'];
-          outHeaders['content-length'] = String(buf.length);
-          outHeaders['cache-control'] = 'no-store';
-          res.writeHead(status, outHeaders);
-          res.end(buf);
-        });
-      } else {
-        if (!res.headersSent) res.writeHead(status, outHeaders);
-        upRes.pipe(res);
-      }
-    });
-
-    upReq.on('error', (err) => {
-      if (res.headersSent) { try { res.destroy(); } catch {} return; }
-      res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(`<div style="font-family:sans-serif;padding:32px;color:#b91c1c"><h3>无法连接到目标项目：${escapeHtml(targetUrl.origin)}</h3><p>${escapeHtml(err.message)}</p><p>请确认目标开发服务器已经启动。</p></div>`);
-    });
-    res.on('close', () => { if (!res.writableEnded) upReq.destroy(); });
-    req.pipe(upReq);
   }
 
   const server = createServer(async (req, res) => {
@@ -586,7 +529,7 @@ export async function startLiveServer(opts = {}) {
         if (pid === null) { res.writeHead(400); res.end('bad request'); return; }
         const pg = (currentPlan.pages || []).find((x) => x.id === pid);
         if (!pg || !pg.html) { res.writeHead(404); res.end('no local page'); return; }
-        return serveLocalFile(res, resolve(planDir, pg.html), buildInjectTag(urlObj));
+        return serveLocalFile(res, resolve(planDir, pg.html), buildInjectTag(urlObj), true);
       }
 
       // 2. Live Agent Bridge API (/__smyw/api/*)
@@ -829,29 +772,22 @@ export async function startLiveServer(opts = {}) {
         return;
       }
 
-      const tgt = getTarget();
-      if (tgt.kind === 'http') {
-        return proxyToUpstream(req, res, urlObj, tgt.url);
-      }
-      if (tgt.kind === 'dir') {
+      const baseDir = getTargetDir();
+      if (baseDir) {
         const cleanPath = safeDecode(p === '/' ? '/index.html' : p);
         if (cleanPath === null) { res.writeHead(400); res.end('bad request'); return; }
-        const baseDir = resolve(tgt.dir);
         let candidate = resolve(baseDir, '.' + cleanPath);
         if (candidate !== baseDir && !candidate.startsWith(baseDir + sep)) {
           res.writeHead(403); res.end('forbidden'); return;
         }
-        if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
-          const idx = join(candidate, 'index.html');
-          if (existsSync(idx)) candidate = idx;
-          else if (existsSync(join(baseDir, 'index.html'))) candidate = join(baseDir, 'index.html');
-        }
+        // Directory index only; anything missing is a plain 404 (no SPA fallback, no forwarding).
+        if (existsSync(candidate) && statSync(candidate).isDirectory()) candidate = join(candidate, 'index.html');
         const wantInject = isIframeFetch ? buildInjectTag(urlObj) : null;
-        return serveLocalFile(res, candidate, wantInject);
+        return serveLocalFile(res, candidate, wantInject, true);
       }
 
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('未配置 target（请在 plan.json 中设置 target 或通过 --target 指定目标 URL / 本地目录）');
+      res.end('未配置 target（请在 plan.json 中设置 target，或通过 --target 指定静态快照目录）');
     } catch (err) {
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -869,7 +805,7 @@ export async function startLiveServer(opts = {}) {
     server.listen(port, host, () => res());
   });
 
-  boundPort = server.address().port;
+  const boundPort = server.address().port;
   const baseUrl = `http://${host}:${boundPort}`;
   const reviewUrl = `${baseUrl}/__smyw/`;
   const info = { url: baseUrl, reviewUrl, port: boundPort, host, token, planPath, pid: process.pid, startedAt: new Date().toISOString() };
@@ -924,7 +860,7 @@ if (isEntryPoint()) {
     else if (a === '--open') doOpen = true;
     else if (a === '--check') checkOnly = true;
     else if (a === '-h' || a === '--help') {
-      console.log('用法: node serve.mjs <plan.json|dir> [--target <url|dir>] [--port 0] [--host 127.0.0.1] [--driver queue|claude] [--resume <sid>] [--no-fork] [--open] [--check]');
+      console.log('用法: node serve.mjs <plan.json|dir> [--target <静态目录>] [--port 0] [--host 127.0.0.1] [--driver queue|claude] [--resume <sid>] [--no-fork] [--open] [--check]');
       process.exit(0);
     } else if (!planPath) planPath = a;
   }
@@ -934,7 +870,7 @@ if (isEntryPoint()) {
   }
   if (checkOnly) {
     try {
-      const res = loadPlan(planPath, { checkStyles: true });
+      const res = loadPlan(planPath, { checkStyles: true, target });
       res.warnings.forEach((w) => console.log('⚠ ' + w));
       res.errors.forEach((e) => console.error('✖ ' + e));
       console.log(res.summary);
