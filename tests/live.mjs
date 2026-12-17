@@ -7,7 +7,7 @@
 // 5. Framework-agnostic static CSS dead-class audit & zero framework hardcoding check
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +43,18 @@ try {
     const { stdout } = await execFileAsync('node', [serveCli, planPath, '--check']);
     assert.match(stdout, /校验通过/);
     assert.match(stdout, /界面改动 7 处/);
+  });
+
+  await test('CLI runs when invoked through a symlinked skill directory', async () => {
+    const linkDir = mkdtempSync(join(tmpdir(), 'smyw-symlink-test-'));
+    try {
+      const linkedSkill = join(linkDir, 'smyw');
+      symlinkSync(join(root, 'skills/smyw'), linkedSkill, 'dir');
+      const { stdout } = await execFileAsync('node', [join(linkedSkill, 'scripts/serve.mjs'), planPath, '--check']);
+      assert.match(stdout, /校验通过/);
+    } finally {
+      rmSync(linkDir, { recursive: true, force: true });
+    }
   });
 
   await test('Local-dir target serves shell, injects SDK into Before/After, and serves patch JS', async () => {
@@ -362,4 +374,4 @@ try {
   rmSync(work, { recursive: true, force: true });
 }
 
-console.log(`\nPassed ${passed}/5 integration tests.`);
+console.log(`\nPassed ${passed}/6 integration tests.`);
