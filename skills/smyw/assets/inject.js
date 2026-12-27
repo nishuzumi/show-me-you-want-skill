@@ -836,7 +836,10 @@
     }
   }
 
-  const markResizeObs = new ResizeObserver(() => scheduleLayout());
+  const markResizeObs = new ResizeObserver((entries) => {
+    scheduleLayout();
+    if (panelRoot && entries.some((e) => e.target === panelRoot)) scheduleSizeReport();
+  });
 
   function el(html) {
     const t = document.createElement('template');
@@ -2184,7 +2187,12 @@
   function measureContentHeight() {
     if (panelRoot) {
       const r = panelRoot.getBoundingClientRect();
-      return Math.max(120, Math.ceil(Math.max(panelRoot.scrollHeight || 0, r.height || 0)));
+      const cs = getComputedStyle(panelRoot);
+      const clipsY = cs.overflowY === 'hidden' || cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'clip';
+      const boxH = r.height || 0;
+      const scrollH = (clipsY && boxH > 0) ? boxH : (panelRoot.scrollHeight || 0);
+      const bottom = r.bottom > 0 ? r.bottom : 0;
+      return Math.max(120, Math.ceil(Math.max(boxH, scrollH, bottom)));
     }
     if (!document.body) return 0;
     let maxB = 0;
@@ -2210,11 +2218,15 @@
     return Math.ceil(maxB + 28);
   }
   function scheduleSizeReport() {
+    if (PANEL_ID && !panelMounted) return;
     clearTimeout(sizeTimer);
     sizeTimer = setTimeout(() => {
+      if (PANEL_ID && !panelMounted) return;
+      if (panelRoot && !IS_PRESENT) ensurePanelGeometry(panelRoot);
       const h = measureContentHeight();
       const minH = panelRoot ? 100 : 300;
-      if (h >= minH && Math.abs(h - lastReportedH) > 10) {
+      const diffThresh = panelRoot ? 2 : 10;
+      if (h >= minH && Math.abs(h - lastReportedH) > diffThresh) {
         lastReportedH = h;
         post('smyw:size', { height: h });
       }
@@ -2267,7 +2279,88 @@
     })();
   }
 
-  const PANEL_ATTRS = ['data-smyw-panel-keep', 'data-smyw-panel-hide', 'data-smyw-present-hide', 'data-smyw-present-clear'];
+  const PANEL_ATTRS = ['data-smyw-panel-keep', 'data-smyw-panel-hide', 'data-smyw-panel-display', 'data-smyw-present-hide', 'data-smyw-present-clear'];
+  const panelInlineFixes = new Map();
+  function clearPanelInlineFixes() {
+    for (const [el, prev] of panelInlineFixes.entries()) {
+      if (!el || !el.style) continue;
+      for (const [prop, saved] of Object.entries(prev)) {
+        if (saved.value) el.style.setProperty(prop, saved.value, saved.priority);
+        else el.style.removeProperty(prop);
+      }
+    }
+    panelInlineFixes.clear();
+  }
+  function setPanelInlineFix(el, prop, val) {
+    if (!el || !el.style) return;
+    let saved = panelInlineFixes.get(el);
+    if (!saved) { saved = {}; panelInlineFixes.set(el, saved); }
+    if (!(prop in saved)) {
+      saved[prop] = { value: el.style.getPropertyValue(prop), priority: el.style.getPropertyPriority(prop) };
+    }
+    el.style.setProperty(prop, val, 'important');
+  }
+  function readPanelGeometry(target) {
+    if (!target || !target.isConnected) return null;
+    const r = target.getBoundingClientRect();
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    const cs = getComputedStyle(target);
+    return {
+      left: Math.round(r.left * 10) / 10,
+      top: Math.round(r.top * 10) / 10,
+      width: Math.round(r.width * 10) / 10,
+      height: Math.round(r.height * 10) / 10,
+      right: Math.round(r.right * 10) / 10,
+      bottom: Math.round(r.bottom * 10) / 10,
+      scrollWidth: target.scrollWidth || 0,
+      scrollHeight: target.scrollHeight || 0,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      display: cs.display,
+      position: cs.position,
+      ok: Math.abs(r.left) <= 1 && Math.abs(r.top) <= 1 && r.right <= vw + 1 && r.width > 0 && r.height > 0
+    };
+  }
+  function ensurePanelGeometry(target) {
+    if (IS_PRESENT || !target || !target.isConnected) return null;
+    if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+    let g = readPanelGeometry(target);
+    if (!g || g.ok) return g;
+    // Fallback enforcement only when higher-specificity / @layer !important / inline !important
+    // or collapsing first-child margins bypassed #__smyw_panel_css.
+    if (Math.abs(g.top) > 1 && g.display === 'block') {
+      setPanelInlineFix(target, 'display', 'flow-root');
+      g = readPanelGeometry(target);
+      if (g && g.ok) return g;
+    }
+    const targetProps = [
+      ['position', 'relative'], ['inset', 'auto'], ['inset-block', 'auto'], ['inset-inline', 'auto'],
+      ['margin', '0'], ['float', 'none'], ['clear', 'none'], ['box-sizing', 'border-box'],
+      ['width', '100%'], ['min-width', '0'], ['max-width', '100%'],
+      ['transform', 'none'], ['translate', 'none'], ['rotate', 'none'], ['scale', 'none'],
+      ['clip', 'auto'], ['clip-path', 'none'], ['opacity', '1'], ['visibility', 'visible']
+    ];
+    for (const [p, v] of targetProps) setPanelInlineFix(target, p, v);
+    g = readPanelGeometry(target);
+    if (g && !g.ok && (Math.abs(g.left) > 1 || Math.abs(g.top) > 1 || g.right > g.viewportWidth + 1)) {
+      const ancProps = [
+        ['position', 'static'], ['inset', 'auto'], ['inset-block', 'auto'], ['inset-inline', 'auto'],
+        ['display', 'flow-root'], ['margin', '0'], ['padding', '0'], ['border', '0'],
+        ['width', '100%'], ['min-width', '0'], ['max-width', 'none'], ['height', '100%'],
+        ['overflow', 'visible'], ['clip', 'auto'], ['clip-path', 'none'],
+        ['transform', 'none'], ['translate', 'none'], ['rotate', 'none'], ['scale', 'none'],
+        ['contain', 'none']
+      ];
+      let cur = target.parentElement;
+      while (cur && cur !== document.documentElement) {
+        for (const [p, v] of ancProps) setPanelInlineFix(cur, p, v);
+        cur = cur.parentElement;
+      }
+      g = readPanelGeometry(target);
+    }
+    return g;
+  }
   function writePanelCss() {
     let ps = document.getElementById('__smyw_panel_css');
     if (!ps) {
@@ -2290,31 +2383,61 @@
       return;
     }
     ps.textContent = `
-      html, body { background: #fff !important; min-height: 0 !important; height: auto !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
+      html, body {
+        display: block !important; position: static !important; inset: auto !important;
+        width: 100% !important; height: 100% !important;
+        min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important;
+        margin: 0 !important; padding: 0 !important; border: 0 !important; box-sizing: border-box !important;
+        overflow: hidden !important; background: #fff !important;
+        transform: none !important; translate: none !important; rotate: none !important; scale: none !important;
+      }
       body > *:not([data-smyw-panel-keep]), [data-smyw-panel-hide="1"] { display: none !important; }
       [data-smyw-panel-keep="ancestor"] {
-        position: static !important; inset: auto !important; display: block !important;
-        width: 100% !important; height: auto !important; min-height: 0 !important; max-height: none !important;
-        background: transparent !important; padding: 0 !important; margin: 0 !important;
-        box-shadow: none !important; z-index: auto !important;
+        position: static !important; inset: auto !important; inset-block: auto !important; inset-inline: auto !important;
+        display: flow-root !important; float: none !important; clear: none !important; box-sizing: border-box !important;
+        width: 100% !important; min-width: 0 !important; max-width: none !important;
+        height: 100% !important; min-height: 0 !important; max-height: none !important;
+        background: transparent !important; background-image: none !important; padding: 0 !important; margin: 0 !important;
+        border: 0 !important; border-radius: 0 !important; box-shadow: none !important; outline: none !important;
+        overflow: visible !important; clip: auto !important; clip-path: none !important;
+        mask: none !important; -webkit-mask: none !important;
+        transform: none !important; translate: none !important; rotate: none !important; scale: none !important;
+        filter: none !important; backdrop-filter: none !important;
+        opacity: 1 !important; visibility: visible !important;
+        contain: none !important; z-index: auto !important;
+        animation: none !important; transition: none !important;
       }
       [data-smyw-panel-keep="target"] {
-        position: static !important; inset: auto !important; display: block !important;
-        width: 100% !important; max-width: 100% !important; height: auto !important; max-height: none !important;
+        position: relative !important; inset: auto !important; inset-block: auto !important; inset-inline: auto !important;
+        float: none !important; clear: none !important; box-sizing: border-box !important;
+        width: 100% !important; min-width: 0 !important; max-width: 100% !important;
         margin: 0 !important; box-shadow: none !important; border-radius: 0 !important;
-        transform: none !important; animation: none !important;
+        transform: none !important; translate: none !important; rotate: none !important; scale: none !important;
+        clip: auto !important; clip-path: none !important; mask: none !important; -webkit-mask: none !important;
+        opacity: 1 !important; visibility: visible !important;
+        animation: none !important; transition: none !important;
       }
+      [data-smyw-panel-display="block"] { display: block !important; }
+      [data-smyw-panel-display="flex"] { display: flex !important; }
+      [data-smyw-panel-display="grid"] { display: grid !important; }
     `;
   }
   // Mark target + ancestor chain (no edit replay; safe to call mid-replay)
   function adoptPanelRoot(target) {
     panelRoot = target;
     panelMounted = true;
+    clearPanelInlineFixes();
     // Present mode: sub-layers already opened inside the panel survive a re-adopt
     const prevLayers = (IS_PRESENT && document.body) ? [...document.body.children].filter((c) => c.getAttribute('data-smyw-panel-keep') === 'ancestor') : [];
-    document.querySelectorAll('[data-smyw-panel-keep], [data-smyw-panel-hide], [data-smyw-present-hide], [data-smyw-present-clear]').forEach((x) => {
+    document.querySelectorAll(PANEL_ATTRS.map((a) => `[${a}]`).join(', ')).forEach((x) => {
       PANEL_ATTRS.forEach((a) => x.removeAttribute(a));
     });
+    if (!IS_PRESENT) {
+      const disp = getComputedStyle(target).display;
+      if (disp === 'none' || disp === 'inline' || disp === 'contents') target.setAttribute('data-smyw-panel-display', 'block');
+      else if (disp === 'inline-flex') target.setAttribute('data-smyw-panel-display', 'flex');
+      else if (disp === 'inline-grid') target.setAttribute('data-smyw-panel-display', 'grid');
+    }
     const chain = [];
     let cur = target;
     while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -2349,6 +2472,7 @@
     }
     prevLayers.forEach((c) => { if (c.isConnected && !c.hasAttribute('data-smyw-panel-keep')) c.setAttribute('data-smyw-panel-keep', 'ancestor'); });
     writePanelCss();
+    if (!IS_PRESENT) ensurePanelGeometry(target);
     try { markResizeObs.observe(target); } catch {}
     if (IS_PRESENT) startPresentWatch();
   }
@@ -2356,7 +2480,12 @@
     adoptPanelRoot(target);
     // Replay key includes panel-connected state → panel-scoped edits now re-apply relative to panelRoot
     if (SIDE === 'after') replayEdits(currentEditOps);
-    requestAnimationFrame(() => { scheduleSizeReport(); scheduleLayout(); auditUnmatchedClasses(); });
+    requestAnimationFrame(() => {
+      if (!IS_PRESENT && panelRoot) ensurePanelGeometry(panelRoot);
+      scheduleSizeReport();
+      scheduleLayout();
+      auditUnmatchedClasses();
+    });
   }
 
   // ---- Present mode: keep later sub-layers (selects/popovers/nested dialogs) + report panel closing ----
@@ -2684,7 +2813,8 @@
     ready, el, mark, insert, remove, toast, cssPath, elemLabel,
     modal: (opts) => createOverlay('modal', opts),
     drawer: (opts) => createOverlay('drawer', opts),
-    auditStyles: auditUnmatchedClasses
+    auditStyles: auditUnmatchedClasses,
+    panelGeometry: () => readPanelGeometry(panelRoot)
   };
 
   function loadAssets() {
@@ -2748,5 +2878,8 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', loadAssets);
   else loadAssets();
   window.addEventListener('load', scheduleSizeReport);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => { if (!PANEL_ID || panelMounted) scheduleSizeReport(); }).catch(() => {});
+  }
   post('smyw:frame-loaded', {});
 })();

@@ -15,6 +15,8 @@
   const ACTOR_ORDER = ['user', 'frontend', 'backend', 'db', 'external', 'system'];
   const KIND_LBL = { service: '服务', api: '接口', model: '数据表', job: '定时任务', config: '配置', field: '字段', index: '索引', function: '函数' };
   const PANEL_KIND_LBL = { modal: '弹窗', drawer: '抽屉', popover: '浮层', subpage: '子页面', panel: '次级面板' };
+  const PANEL_VIEWPORT_MIN_H = 900;
+  const PANEL_DEFAULT_H = 440;
   const QUICK_TAGS = [
     '方向对，微调即可', '和现有页面不统一', '流程太复杂', '信息密度过高',
     '缺边界状态', '视觉层次不清', '操作路径太长', '文案不够清晰', '缺少错误/空态提示'
@@ -162,6 +164,7 @@
     userMovedCam: false,
     artboardHeights: {},
     panelHeights: {},
+    panelSideHeights: {},
     anchors: {},
     hotspots: {},
     styleAudit: {},
@@ -1642,13 +1645,26 @@
       const cl = document.getElementById('smyw-canvas-layer');
       if (cl && cl.style.display === 'none') return;
       if (framePanel) {
+        const side = srcFrame.dataset.smywFrame === 'before' ? 'before' : 'after';
         const key = `${framePage}:${framePanel}`;
         const prev = state.panelHeights[key] || 0;
         // Same ceiling as artboards: guards against 100vh content growing with its own frame.
-        const next = Math.max(140, Math.min(2400, Math.ceil(Number(d.height))));
-        if (Math.abs(next - prev) > 10) {
+        const clamped = Math.max(140, Math.min(2400, Math.ceil(Number(d.height))));
+        state.panelSideHeights[`${key}:${side}`] = clamped;
+        const otherSide = side === 'before' ? 'after' : 'before';
+        const otherH = state.panelSideHeights[`${key}:${otherSide}`] || 0;
+        const next = Math.max(clamped, otherH);
+        if (Math.abs(next - prev) > 2) {
           state.panelHeights[key] = next;
-          document.querySelectorAll(`[data-panel-body="${CSS.escape(framePanel)}"]`).forEach((b) => { b.style.height = next + 'px'; });
+          const vpH = Math.max(PANEL_VIEWPORT_MIN_H, next);
+          const scope = document.querySelector(`[data-panel-page="${CSS.escape(framePage)}"][data-panel-id="${CSS.escape(framePanel)}"]`);
+          const bodies = scope
+            ? scope.querySelectorAll(`[data-panel-body="${CSS.escape(framePanel)}"]`)
+            : document.querySelectorAll(`[data-panel-body="${CSS.escape(framePanel)}"]`);
+          bodies.forEach((b) => {
+            b.style.height = next + 'px';
+            b.style.setProperty('--pn-vp-h', vpH + 'px');
+          });
           animateWireSync(290);
           requestAnimationFrame(() => { if (state.tab === 'canvas' && state.mode === 'canvas' && !state.userMovedCam) fitCanvas(); });
         }
@@ -3150,7 +3166,7 @@
       const pn = pg ? effectivePanels(pg).find((x) => x.id === tgt.panel) : null;
       const kindLbl = (pn && PANEL_KIND_LBL[pn.kind]) || '面板';
       const w = pn ? Math.max(300, Number(pn.width) || 440) : 440;
-      const ht = (pn && state.panelHeights[`${tgt.page}:${pn.id}`]) || (pn && Number(pn.height)) || 240;
+      const ht = (pn && state.panelHeights[`${tgt.page}:${pn.id}`]) || (pn && Number(pn.height)) || PANEL_DEFAULT_H;
       secs.push(h('div', { class: 'p-sec' },
         h('div', { class: 'p-sec-h' }, h('span', null, `${kindLbl}画板`), h('span', { style: 'font-weight:400;color:var(--text-3)' }, `${w} × ${ht}`)),
         h('div', { style: 'display:flex;align-items:center;gap:6px' },
@@ -3895,12 +3911,13 @@
     const chg = pn.change || 'added';
     const kindLbl = PANEL_KIND_LBL[pn.kind] || '面板';
     const w = Math.max(300, Number(pn.width) || 440);
-    const ht = state.panelHeights[`${page.id}:${pn.id}`] || Number(pn.height) || 240;
+    const ht = state.panelHeights[`${page.id}:${pn.id}`] || Number(pn.height) || PANEL_DEFAULT_H;
+    const vpH = Math.max(PANEL_VIEWPORT_MIN_H, ht);
     const hasBefore = !!(pn.beforeAction || pn.beforePath || (pn.path && chg === 'modified'));
 
     const beforeSide = hasBefore
       ? h('div', { class: 'pn-mini before', style: `width:${w}px` },
-          h('div', { class: 'pn-mini-body', 'data-panel-body': pn.id, 'data-panel-side': 'before', style: `width:${w}px;height:${ht}px` },
+          h('div', { class: 'pn-mini-body', 'data-panel-body': pn.id, 'data-panel-side': 'before', style: `width:${w}px;height:${ht}px;--pn-vp-h:${vpH}px` },
             h('div', { class: 'ab-shield' }),
             h('iframe', { name: `smyw:before:${page.id}:${pn.id}`, 'data-smyw-frame': 'before', 'data-smyw-page': page.id, 'data-smyw-panel': pn.id, src: frameUrl(page, 'before', pn) })
           )
@@ -3908,7 +3925,7 @@
       : h('div', { class: 'pn-before-void' }, h('span', null, 'Before'), h('span', null, `无此${kindLbl}`));
 
     const afterSide = h('div', { class: 'pn-mini after', style: `width:${w}px` },
-      h('div', { class: 'pn-mini-body', 'data-panel-body': pn.id, 'data-panel-side': 'after', style: `width:${w}px;height:${ht}px` },
+      h('div', { class: 'pn-mini-body', 'data-panel-body': pn.id, 'data-panel-side': 'after', style: `width:${w}px;height:${ht}px;--pn-vp-h:${vpH}px` },
         h('div', { class: 'ab-shield' }),
         h('iframe', { name: `smyw:after:${page.id}:${pn.id}`, 'data-smyw-frame': 'after', 'data-smyw-page': page.id, 'data-smyw-panel': pn.id, src: frameUrl(page, 'after', pn) })
       )
@@ -4005,8 +4022,8 @@
           if (!colEl) return;
           let cursorY = worldOffsetOf(colEl, world).y;
           list.forEach((pn) => {
-            const dstNode = world.querySelector(`[data-panel-id="${CSS.escape(pn.id)}"]`);
-            const parentNode = pn.parent ? world.querySelector(`[data-panel-id="${CSS.escape(pn.parent)}"]`) : null;
+            const dstNode = world.querySelector(`[data-panel-page="${CSS.escape(p.id)}"][data-panel-id="${CSS.escape(pn.id)}"]`);
+            const parentNode = pn.parent ? world.querySelector(`[data-panel-page="${CSS.escape(p.id)}"][data-panel-id="${CSS.escape(pn.parent)}"]`) : null;
             if (!dstNode || !parentNode) return;
             const desiredY = worldOffsetOf(parentNode, world).y;
             const extra = Math.max(0, Math.round(desiredY - cursorY));
@@ -4017,10 +4034,10 @@
       }
 
       cols.flatMap(([, list]) => list).forEach((pn, idx) => {
-        const dstNode = world.querySelector(`[data-panel-id="${CSS.escape(pn.id)}"]`);
+        const dstNode = world.querySelector(`[data-panel-page="${CSS.escape(p.id)}"][data-panel-id="${CSS.escape(pn.id)}"]`);
         if (!dstNode) return;
         const srcBody = pn.parent
-          ? world.querySelector(`[data-panel-body="${CSS.escape(pn.parent)}"][data-panel-side="after"]`)
+          ? world.querySelector(`[data-panel-page="${CSS.escape(p.id)}"][data-panel-id="${CSS.escape(pn.parent)}"] [data-panel-body="${CSS.escape(pn.parent)}"][data-panel-side="after"]`)
           : world.querySelector(`[data-ab-page="${CSS.escape(p.id)}"][data-ab-side="after"] [data-ab-body="${CSS.escape(p.id)}"]`);
         if (!srcBody) return;
 
