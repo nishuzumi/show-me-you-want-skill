@@ -10,6 +10,7 @@
 // 5. Trigger Router fallback portal (__smyw_present=1) opens & Esc closes portal before exiting 1:1
 // 6. Entering & exiting 1:1 interactive mode keeps canvas wires intact; live wire layer survives redraw
 // 7. Agent attach-edits toggle pill & edits_absorbed scrubs Undo/Redo history
+// 8. Universal panel isolation matrix: Tailwind v4 translate+grid+%, Flex drawer, vh-clamped body + fixed-px scroll list, hostile ancestors + layered !important, asymmetric Before/After & page-scoped height sync
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
@@ -110,6 +111,125 @@ const planPath = join(work, 'plan.json');
 {
   const plan = JSON.parse(readFileSync(planPath, 'utf8'));
   plan.pages[0].panels.push({ id: 'panel-nested', name: '嵌套卡片', kind: 'subpage', change: 'modified', width: 1000, extract: '#timeline-card' });
+  // Matrix fixture pages covering mainstream modal/drawer/popover isolation patterns
+  const appDir = join(work, 'app');
+  writeFileSync(join(appDir, 'matrix-host.html'), '<!doctype html><html><body><main style="padding:24px">Matrix Host</main></body></html>');
+  writeFileSync(join(appDir, 'tw-grid-before.html'), [
+    '<!doctype html><html><head><meta charset="utf-8"><style>',
+    '  @layer utilities {',
+    '    .tw-center { position: fixed; top: 50%; left: 50%; translate: -50% -50%; }',
+    '    .tw-size { width: min(820px, calc(100% - 2rem)); height: 300px; max-height: calc(100% - 2rem); overflow: hidden; }',
+    '  }',
+    '  body[data-scroll-locked] { position: fixed; top: -180px; width: 100%; padding-right: 16px; }',
+    '  .sheet { display: grid; grid-template: auto minmax(0,1fr) / 200px minmax(0,1fr); background: #fff; }',
+    '  .sheet > h2 { margin: 0; padding: 20px; background: #f3f1ee; }',
+    '  .nav { grid-area: 2 / 1; background: #f3f1ee; padding: 12px; display: flex; flex-direction: column; gap: 6px; }',
+    '  .pane { grid-area: 1 / 2 / 3 / 3; padding: 20px; display: flex; flex-direction: column; min-height: 0; }',
+    '  .close-btn { position: absolute; top: 16px; right: 16px; width: 32px; height: 32px; }',
+    '</style></head><body data-scroll-locked="1">',
+    '  <div class="veil" style="position:fixed;inset:0;background:rgba(0,0,0,.5)"></div>',
+    '  <div role="dialog" class="sheet tw-center tw-size">',
+    '    <h2>设置</h2>',
+    '    <div class="nav"><button>常规</button><button>AI 模型</button></div>',
+    '    <div class="pane"><h3>旧版设置</h3><p>内容较少，高度约 300px。</p></div>',
+    '    <button class="close-btn" id="tw-close">✕</button>',
+    '  </div>',
+    '</body></html>'
+  ].join('\n'));
+  writeFileSync(join(appDir, 'tw-grid-after.html'), [
+    '<!doctype html><html><head><meta charset="utf-8"><style>',
+    '  @layer utilities {',
+    '    .tw-center { position: fixed; top: 50%; left: 50%; translate: -50% -50%; }',
+    '    .tw-size { width: min(820px, calc(100% - 2rem)); height: min(640px, calc(100% - 2rem)); max-height: calc(100% - 2rem); overflow: hidden; }',
+    '  }',
+    '  body[data-scroll-locked] { position: fixed; top: -220px; width: 100%; padding-right: 16px; }',
+    '  .sheet { display: grid; grid-template: auto minmax(0,1fr) / 200px minmax(0,1fr); background: #fff; }',
+    '  .sheet > h2 { margin: 0; padding: 20px; background: #f3f1ee; }',
+    '  .nav { grid-area: 2 / 1; background: #f3f1ee; padding: 12px; display: flex; flex-direction: column; gap: 6px; }',
+    '  .pane { grid-area: 1 / 2 / 3 / 3; padding: 20px; display: flex; flex-direction: column; min-height: 0; }',
+    '  .pane-body { flex: 1; min-height: 0; overflow-y: auto; }',
+    '  .close-btn { position: absolute; top: 16px; right: 16px; width: 32px; height: 32px; }',
+    '</style></head><body data-scroll-locked="1">',
+    '  <div class="veil" style="position:fixed;inset:0;background:rgba(0,0,0,.5)"></div>',
+    '  <div role="dialog" class="sheet tw-center tw-size">',
+    '    <h2>设置</h2>',
+    '    <div class="nav"><button>常规</button><button>AI 模型</button><button>更新</button><button>数据</button></div>',
+    '    <div class="pane"><h3>更新</h3><div class="pane-body"><div style="height:420px;background:#eef6ff;padding:12px">新版更新配置与进度卡片</div></div></div>',
+    '    <button class="close-btn" id="tw-close">✕</button>',
+    '  </div>',
+    '</body></html>'
+  ].join('\n'));
+  writeFileSync(join(appDir, 'flex-drawer.html'), [
+    '<!doctype html><html><head><meta charset="utf-8"><style>',
+    '  .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: 480px; height: 100vh; display: flex; flex-direction: column; background: #fff; }',
+    '  .drawer-head { padding: 16px 20px; border-bottom: 1px solid #eee; font-weight: 600; }',
+    '  .drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px; }',
+    '  .drawer-foot { padding: 12px 20px; border-top: 1px solid #eee; background: #fafafa; }',
+    '</style></head><body>',
+    '  <aside class="drawer" id="mx-drawer">',
+    '    <div class="drawer-head">详情抽屉</div>',
+    '    <div class="drawer-body"><p>主内容区域自动撑开并可滚动。</p></div>',
+    '    <div class="drawer-foot" id="mx-drawer-foot"><button>保存修改</button></div>',
+    '  </aside>',
+    '</body></html>'
+  ].join('\n'));
+  writeFileSync(join(appDir, 'vh-scroll.html'), [
+    '<!doctype html><html><head><meta charset="utf-8"><style>',
+    '  .vh-modal { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 700px; padding: 20px; background: #fff; }',
+    '  .vh-head { height: 48px; font-weight: 600; }',
+    '  .vh-body { max-height: calc(100vh - 160px); overflow-y: auto; }',
+    '  .vh-block { height: 260px; background: #f6f8fa; margin-bottom: 12px; padding: 12px; }',
+    '  .fixed-list { max-height: 110px; overflow-y: auto; border: 1px solid #ddd; padding: 8px; }',
+    '  .fixed-row { height: 34px; }',
+    '  .vh-foot { height: 44px; margin-top: 12px; }',
+    '</style></head><body>',
+    '  <div class="vh-modal" id="mx-vh-modal">',
+    '    <div class="vh-head">带视口高度上限与固定滚动列表的弹窗</div>',
+    '    <div class="vh-body" id="mx-vh-body">',
+    '      <div class="vh-block">核心表单区域（应完整展示不被 240px 或反馈闭环压扁）</div>',
+    '      <div class="fixed-list" id="mx-fixed-list">',
+    '        <div class="fixed-row">Row 1</div><div class="fixed-row">Row 2</div><div class="fixed-row">Row 3</div>',
+    '        <div class="fixed-row">Row 4</div><div class="fixed-row">Row 5</div><div class="fixed-row">Row 6</div>',
+    '      </div>',
+    '    </div>',
+    '    <div class="vh-foot"><button id="mx-expand">展开更多</button></div>',
+    '  </div>',
+    '</body></html>'
+  ].join('\n'));
+  writeFileSync(join(appDir, 'hostile-anc.html'), [
+    '<!doctype html><html><head><meta charset="utf-8"><style>',
+    '  @layer utilities { .tw-layer-imp { position: fixed !important; top: 50% !important; left: 50% !important; translate: -50% -50% !important; } }',
+    '  body { display: flex; align-items: center; justify-content: center; min-height: 100vh; }',
+    '  .anc-outer { transform: translate(60px, 40px) scale(0.85); translate: 30px 20px; padding: 36px; border: 12px solid #222; }',
+    '  .anc-clip { overflow: hidden; max-height: 160px; clip-path: inset(20px); contain: paint; }',
+    '  .nested-modal { width: 660px; min-width: 660px; background: #fff; }',
+    '  .nested-modal h3 { margin-top: 28px; }',
+    '  .nested-modal .inner { height: 340px; padding: 16px; background: #eefaf0; }',
+    '</style></head><body>',
+    '  <div class="anc-outer"><div class="anc-clip">',
+    '    <div class="sib-noise">页面噪音兄弟节点</div>',
+    '    <div class="nested-modal tw-layer-imp" id="mx-hostile"><h3>嵌套在恶劣祖先链中的弹窗</h3><div class="inner">完整内容应无偏移、无裁剪</div></div>',
+    '  </div></div>',
+    '</body></html>'
+  ].join('\n'));
+  writeFileSync(join(appDir, 'tall-scoped.html'), [
+    '<!doctype html><html><head><meta charset="utf-8"><style>',
+    '  .tall-panel { height: 700px; padding: 20px; background: #fff; }',
+    '</style></head><body><div class="tall-panel" id="mx-tall">同 ID 跨页作用域校验面板（700px）</div></body></html>'
+  ].join('\n'));
+  plan.pages.push({
+    id: 'panel-matrix',
+    name: '面板隔离矩阵',
+    path: '/matrix-host.html',
+    viewport: 1200,
+    panels: [
+      { id: 'mx-tw-grid', name: 'Tailwind v4 Grid 弹窗', kind: 'modal', change: 'modified', width: 820, beforePath: '/tw-grid-before.html', path: '/tw-grid-after.html', extract: '.sheet' },
+      { id: 'mx-flex-drawer', name: 'Flex 吸底抽屉', kind: 'drawer', change: 'added', width: 480, path: '/flex-drawer.html', extract: '#mx-drawer' },
+      { id: 'mx-vh-scroll', name: 'vh 滚动弹窗', kind: 'modal', change: 'added', width: 640, path: '/vh-scroll.html', extract: '#mx-vh-modal' },
+      { id: 'mx-hostile', name: '恶劣祖先链嵌套弹窗', kind: 'modal', change: 'added', width: 600, path: '/hostile-anc.html', extract: '#mx-hostile' },
+      { id: 'panel-rules', name: '跨页同名面板', kind: 'modal', change: 'added', width: 500, path: '/tall-scoped.html', extract: '#mx-tall' }
+    ]
+  });
   writeFileSync(planPath, JSON.stringify(plan, null, 2));
 }
 const srv = await startLiveServer({ planPath, port: 0 });
@@ -170,7 +290,7 @@ try {
   await test('Default edit mode mounts all secondary panel iframes without swallowing clicks', async () => {
     const res = await evalJs(`(() => {
       const st = window.smyw.state;
-      const frames = [...document.querySelectorAll('#smyw-canvas-layer iframe[data-smyw-frame="after"][data-smyw-panel]')];
+      const frames = [...document.querySelectorAll('#smyw-canvas-layer iframe[data-smyw-frame="after"][data-smyw-page="risk-orders"][data-smyw-panel]')];
       const mounted = frames.map((f) => {
         const root = f.contentDocument?.querySelector('[data-smyw-panel-keep="target"]');
         return { panel: f.dataset.smywPanel, hasRoot: !!root, len: root ? root.textContent.trim().length : 0 };
@@ -305,7 +425,7 @@ try {
     assert.equal(res.oldOpened, false);
     assert.equal(res.newOpened, true);
     assert.equal(res.hasEditedText, true);
-    assert.equal(res.staticWires, 5);
+    assert.equal(res.staticWires, 10);
     assert.equal(res.liveSurvived, true);
   });
 
@@ -398,6 +518,128 @@ try {
     assert.equal(afterAbsorb.afterUndo, 0);
   });
 
+  await test('Universal panel isolation matrix enforces layout fidelity, viewport height contract, and side/page scoping', async () => {
+    const res = await evalJs(`(async () => {
+      const waitFrame = async (page, panel, side = 'after') => {
+        const sel = '#smyw-canvas-layer iframe[data-smyw-frame="' + side + '"][data-smyw-page="' + page + '"][data-smyw-panel="' + panel + '"]';
+        for (let i = 0; i < 60; i++) {
+          const f = document.querySelector(sel);
+          const t = f?.contentDocument?.querySelector('[data-smyw-panel-keep="target"]');
+          if (t && f.contentWindow.__smyw?.panelGeometry) return f;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        throw new Error('Timed out waiting for ' + sel);
+      };
+      const bodyOf = (page, panel, side = 'after') =>
+        document.querySelector('[data-panel-page="' + page + '"][data-panel-id="' + panel + '"] [data-panel-body="' + panel + '"][data-panel-side="' + side + '"]');
+
+      const twAfter = await waitFrame('panel-matrix', 'mx-tw-grid', 'after');
+      const twBefore = await waitFrame('panel-matrix', 'mx-tw-grid', 'before');
+      const drawerF = await waitFrame('panel-matrix', 'mx-flex-drawer', 'after');
+      const vhF = await waitFrame('panel-matrix', 'mx-vh-scroll', 'after');
+      const hostileF = await waitFrame('panel-matrix', 'mx-hostile', 'after');
+      const scopedTallF = await waitFrame('panel-matrix', 'panel-rules', 'after');
+      const riskRulesF = await waitFrame('risk-orders', 'panel-rules', 'after');
+      await new Promise((r) => setTimeout(r, 500));
+
+      // 1. Tailwind v4 translate + grid + min(640px, calc(100%-2rem)) + absolute close button + scroll-locked body
+      const twGeom = twAfter.contentWindow.__smyw.panelGeometry();
+      const twNavR = twAfter.contentDocument.querySelector('.nav').getBoundingClientRect();
+      const twPaneR = twAfter.contentDocument.querySelector('.pane').getBoundingClientRect();
+      const twCloseR = twAfter.contentDocument.querySelector('#tw-close').getBoundingClientRect();
+      // Trigger a late shorter-side resize on Before -> must NOT clobber After's 640px artboard height
+      twBefore.contentDocument.querySelector('.sheet').style.height = '280px';
+      await new Promise((r) => setTimeout(r, 350));
+      const twAfterBodyH = parseFloat(bodyOf('panel-matrix', 'mx-tw-grid', 'after').style.height);
+      const twBeforeBodyH = parseFloat(bodyOf('panel-matrix', 'mx-tw-grid', 'before').style.height);
+
+      // 2. Flex drawer with 100vh + sticky bottom footer
+      const drawerGeom = drawerF.contentWindow.__smyw.panelGeometry();
+      const drawerCs = drawerF.contentWindow.getComputedStyle(drawerF.contentDocument.querySelector('#mx-drawer'));
+      const drawerFootR = drawerF.contentDocument.querySelector('#mx-drawer-foot').getBoundingClientRect();
+      const drawerBodyH = parseFloat(bodyOf('panel-matrix', 'mx-flex-drawer', 'after').style.height);
+
+      // 3. vh-clamped scrollable body + fixed-px inner scroll list + content-box padding + dynamic expansion via ResizeObserver
+      const vhGeomBefore = vhF.contentWindow.__smyw.panelGeometry();
+      const vhScrollBodyR = vhF.contentDocument.querySelector('#mx-vh-body').getBoundingClientRect();
+      const fixedListEl = vhF.contentDocument.querySelector('#mx-fixed-list');
+      const fixedListR = fixedListEl.getBoundingClientRect();
+      const fixedListScrollable = fixedListEl.scrollHeight > fixedListEl.clientHeight + 20;
+      const vhArtboardBefore = parseFloat(bodyOf('panel-matrix', 'mx-vh-scroll', 'after').style.height);
+      const vhIframeH = vhF.contentWindow.innerHeight;
+      // Dynamically append a 220px block inside vh-body -> ResizeObserver must grow panel artboard
+      const extra = vhF.contentDocument.createElement('div');
+      extra.style.cssText = 'height:220px;background:#ffe;margin-top:8px';
+      extra.textContent = '动态展开内容';
+      vhF.contentDocument.querySelector('#mx-vh-body').appendChild(extra);
+      await new Promise((r) => setTimeout(r, 450));
+      const vhArtboardAfter = parseFloat(bodyOf('panel-matrix', 'mx-vh-scroll', 'after').style.height);
+
+      // 4. Hostile ancestor chain + Tailwind v4 layered !important + collapsing first-child margin + flex-centered body
+      const hostileGeom = hostileF.contentWindow.__smyw.panelGeometry();
+      const hostileNoiseShown = hostileF.contentDocument.querySelector('.sib-noise').getClientRects().length > 0;
+
+      // 5. Same panel id ('panel-rules') on two different pages must not overwrite each other's height
+      const riskRulesH = parseFloat(bodyOf('risk-orders', 'panel-rules', 'after').style.height);
+      const matrixRulesH = parseFloat(bodyOf('panel-matrix', 'panel-rules', 'after').style.height);
+      const scopedTallGeom = scopedTallF.contentWindow.__smyw.panelGeometry();
+      const riskRulesGeom = riskRulesF.contentWindow.__smyw.panelGeometry();
+
+      return {
+        twGeom, twNavR: { left: twNavR.left, right: twNavR.right, top: twNavR.top },
+        twPaneR: { left: twPaneR.left, right: twPaneR.right, top: twPaneR.top },
+        twCloseR: { left: twCloseR.left, right: twCloseR.right, top: twCloseR.top, bottom: twCloseR.bottom },
+        twAfterBodyH, twBeforeBodyH,
+        drawerGeom, drawerFlexDir: drawerCs.flexDirection, drawerFootBottom: drawerFootR.bottom, drawerBodyH,
+        vhGeomBefore, vhScrollBodyH: vhScrollBodyR.height, fixedListH: fixedListR.height, fixedListScrollable,
+        vhArtboardBefore, vhArtboardAfter, vhIframeH,
+        hostileGeom, hostileNoiseShown,
+        riskRulesH, matrixRulesH, scopedTallGeom, riskRulesGeom
+      };
+    })()`);
+
+    // 1. Tailwind v4 translate + grid + % height + absolute child + asymmetric Before/After
+    assert.equal(res.twGeom.ok, true, 'Tailwind v4 grid modal geometry invariant failed: ' + JSON.stringify(res.twGeom));
+    assert.equal(res.twGeom.display, 'grid');
+    assert.equal(res.twGeom.position, 'relative');
+    assert.equal(res.twGeom.width, 820);
+    assert.ok(res.twGeom.height >= 636 && res.twGeom.height <= 644, 'expected ~640px height, got ' + res.twGeom.height);
+    assert.ok(res.twNavR.right <= res.twPaneR.left + 1, 'grid two-column layout collapsed');
+    assert.ok(res.twCloseR.left >= 0 && res.twCloseR.right <= 820 && res.twCloseR.top >= 0 && res.twCloseR.bottom <= 644, 'absolute close button escaped panel');
+    assert.ok(res.twAfterBodyH >= 636 && res.twBeforeBodyH >= 636, 'shorter Before side clobbered After height');
+
+    // 2. Flex drawer
+    assert.equal(res.drawerGeom.ok, true, 'Flex drawer geometry invariant failed: ' + JSON.stringify(res.drawerGeom));
+    assert.equal(res.drawerGeom.display, 'flex');
+    assert.equal(res.drawerFlexDir, 'column');
+    assert.equal(res.drawerGeom.width, 480);
+    assert.ok(res.drawerGeom.height >= 896, 'drawer should fill desktop viewport height, got ' + res.drawerGeom.height);
+    assert.ok(res.drawerFootBottom >= 880, 'drawer sticky footer should stay pinned at bottom, got ' + res.drawerFootBottom);
+    assert.ok(res.drawerBodyH >= 896);
+
+    // 3. vh-clamped body + fixed-px inner scroll list + dynamic ResizeObserver expansion
+    assert.equal(res.vhGeomBefore.ok, true, 'vh-scroll modal geometry invariant failed: ' + JSON.stringify(res.vhGeomBefore));
+    assert.equal(res.vhGeomBefore.width, 640);
+    assert.ok(res.vhScrollBodyH >= 360, 'vh-clamped body collapsed: ' + res.vhScrollBodyH);
+    assert.ok(res.fixedListH >= 100 && res.fixedListH <= 130, 'fixed-px inner scroll list should stay ~110px, got ' + res.fixedListH);
+    assert.equal(res.fixedListScrollable, true, 'fixed-px inner scroll list should stay scrollable');
+    assert.ok(res.vhIframeH >= 900, 'panel iframe viewport height should stay >= 900px, got ' + res.vhIframeH);
+    assert.ok(res.vhArtboardBefore >= 480 && res.vhArtboardBefore <= 660, 'artboard should fit content tightly, got ' + res.vhArtboardBefore);
+    assert.ok(res.vhArtboardAfter >= res.vhArtboardBefore + 180, 'ResizeObserver did not grow artboard after dynamic expansion');
+
+    // 4. Hostile ancestor chain + layered !important + collapsing margin
+    assert.equal(res.hostileGeom.ok, true, 'hostile ancestor modal geometry invariant failed: ' + JSON.stringify(res.hostileGeom));
+    assert.equal(res.hostileGeom.width, 600);
+    assert.ok(res.hostileGeom.height >= 340, 'hostile ancestor clipped target height: ' + res.hostileGeom.height);
+    assert.equal(res.hostileNoiseShown, false, 'ancestor sibling leaked into panel');
+
+    // 5. Cross-page same panel id scoping
+    assert.equal(res.scopedTallGeom.ok, true);
+    assert.equal(res.riskRulesGeom.ok, true);
+    assert.ok(res.matrixRulesH >= 695, 'panel-matrix panel-rules height was clobbered: ' + res.matrixRulesH);
+    assert.ok(res.riskRulesH < 500, 'risk-orders panel-rules height was polluted by panel-matrix: ' + res.riskRulesH);
+  });
+
   assert.deepEqual(runtimeExceptions, [], 'Uncaught browser runtime exceptions occurred');
   ws.close();
 } finally {
@@ -406,4 +648,4 @@ try {
   rmSync(work, { recursive: true, force: true });
 }
 
-console.log(`\nPassed ${passed}/6 browser E2E regression tests.`);
+console.log(`\nPassed ${passed}/7 browser E2E regression tests.`);
